@@ -28,6 +28,7 @@ editing inside cells, Jupyter-style commands around them, and your figures inlin
 - ⌨️ Vim editing inside cells, Jupyter-style commands around them
 - 📊 Inline matplotlib and plotly figures (Kitty graphics, iTerm2, Sixel, or halfblocks in tmux)
 - 🖱️ Interactive plotly figures in the `z` output popout
+- 🔎 Zoom (`+`/`-`) and pan (`h`/`j`/`k`/`l`) static figures in the popout
 - 🤖 Built-in Claude assistant on your Claude Code login: chat about a cell or its output, review edits as inline diffs
 - 🔍 Command palette, fuzzy file picker with preview, kernel picker
 - 🧭 Go to definition, references and peek in Python cells (jedi from the kernel's environment)

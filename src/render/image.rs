@@ -20,6 +20,15 @@ pub const MAX_UPSCALE: u32 = 4;
 /// Kitty placeholder diacritics only exist for 297 rows/columns.
 pub const KITTY_MAX_CELLS: u16 = 297;
 
+/// The part of an image the popout shows: `zoom` times the size that fits
+/// the box, centred on (`cx`, `cy`) as fractions of the image.
+#[derive(Clone, Copy)]
+pub struct View {
+    pub zoom: f64,
+    pub cx: f64,
+    pub cy: f64,
+}
+
 pub enum ImageState {
     Pending,
     Ready(SlicedProtocol),
@@ -86,14 +95,14 @@ impl ImageStore {
     /// Register raw encoded image bytes (PNG/JPEG/GIF). Returns the cell size
     /// the image will occupy, kicking off decoding in the background.
     pub fn ensure_bytes(&mut self, hash: u64, bytes: Vec<u8>, max_cols: u16, max_rows: u16) -> Option<(u16, u16)> {
-        self.ensure_fit(hash, bytes, max_cols, max_rows, false)
+        self.ensure_fit(hash, bytes, max_cols, max_rows, None)
     }
 
     /// Like [`ensure_bytes`](Self::ensure_bytes), but stored under an explicit
-    /// `key` (so the same image can exist at several sizes). With `upscale`,
-    /// images smaller than the box are enlarged (up to [`MAX_UPSCALE`]×) to
-    /// fill it, as in the output popout.
-    pub fn ensure_fit(&mut self, key: u64, bytes: Vec<u8>, max_cols: u16, max_rows: u16, upscale: bool) -> Option<(u16, u16)> {
+    /// `key` (so the same image can exist at several sizes). With a `view`,
+    /// that part of the image is enlarged to fill the box (an unzoomed image
+    /// by up to [`MAX_UPSCALE`]×), as in the output popout.
+    pub fn ensure_fit(&mut self, key: u64, bytes: Vec<u8>, max_cols: u16, max_rows: u16, view: Option<View>) -> Option<(u16, u16)> {
         if let Some(e) = self.entries.get(&key) {
             return Some((e.cols, e.rows));
         }
@@ -104,19 +113,25 @@ impl ImageStore {
             .ok()?;
         let font = self.picker.font_size();
         let (max_cols, max_rows) = self.clamp_box(max_cols, max_rows);
-        let (cols, rows) = if upscale {
-            fit_cells(px_w.saturating_mul(MAX_UPSCALE), px_h.saturating_mul(MAX_UPSCALE), font, max_cols, max_rows)
-        } else {
-            fit_cells(px_w, px_h, font, max_cols, max_rows)
+        let (crop, (cols, rows)) = match view {
+            Some(v) => {
+                let (crop, cells) = view_crop(px_w, px_h, font, max_cols, max_rows, v);
+                (Some(crop), cells)
+            }
+            None => (None, fit_cells(px_w, px_h, font, max_cols, max_rows)),
         };
         self.entries.insert(key, ImageEntry { state: ImageState::Pending, cols, rows });
         let picker = self.picker.clone();
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
-            let resize = if upscale { Resize::Scale(Some(FilterType::CatmullRom)) } else { Resize::Fit(None) };
+            let resize = if crop.is_some() { Resize::Scale(Some(FilterType::CatmullRom)) } else { Resize::Fit(None) };
             let result = ::image::load_from_memory(&bytes)
                 .map_err(|e| e.to_string())
                 .and_then(|img| {
+                    let img = match crop {
+                        Some((x, y, w, h)) => img.crop_imm(x, y, w, h),
+                        None => img,
+                    };
                     SlicedProtocol::new_with_resize(&picker, img, Size { width: cols, height: rows }, resize)
                         .map_err(|e| e.to_string())
                 });
@@ -180,4 +195,31 @@ pub fn fit_cells(px_w: u32, px_h: u32, font: FontSize, max_cols: u16, max_rows: 
         cols = max_cols;
     }
     (cols.max(1.0) as u16, rows.max(1.0) as u16)
+}
+
+/// The pixels (x, y, width, height) of a `px_w`×`px_h` image that `view`
+/// shows in a box of `max_cols`×`max_rows` cells, and the cells they fill.
+pub fn view_crop(px_w: u32, px_h: u32, font: FontSize, max_cols: u16, max_rows: u16, view: View) -> ((u32, u32, u32, u32), (u16, u16)) {
+    let (w, h) = (f64::from(px_w.max(1)), f64::from(px_h.max(1)));
+    let box_w = f64::from(max_cols.max(1)) * f64::from(font.width.max(1));
+    let box_h = f64::from(max_rows.max(1)) * f64::from(font.height.max(1));
+    let scale = (box_w / w).min(box_h / h).min(f64::from(MAX_UPSCALE)) * view.zoom;
+    let (vw, vh) = ((box_w / scale).min(w), (box_h / scale).min(h));
+    let x = (view.cx * w - vw / 2.0).clamp(0.0, w - vw);
+    let y = (view.cy * h - vh / 2.0).clamp(0.0, h - vh);
+    let cells = fit_cells((vw * scale).round() as u32, (vh * scale).round() as u32, font, max_cols, max_rows);
+    ((x as u32, y as u32, (vw.round() as u32).max(1), (vh.round() as u32).max(1)), cells)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoomed_view_crops_around_the_centre_and_fills_the_box() {
+        let view = View { zoom: 2.0, cx: 1.0, cy: 0.5 };
+        let (crop, cells) = view_crop(800, 400, FontSize::new(10, 20), 80, 20, view);
+        assert_eq!(crop, (400, 100, 400, 200));
+        assert_eq!(cells, (80, 20));
+    }
 }

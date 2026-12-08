@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::notebook::{CellId, Output, StreamName};
 use crate::theme::Theme;
 use crate::ui::text::{expand_tabs, owned_text, plain, wrap_text};
-use image::ImageStore;
+use image::{ImageStore, View};
 use plotly::PlotlySidecar;
 
 pub enum Rendered {
@@ -269,6 +269,8 @@ pub struct Box {
     /// Popout rendering: fill the box (images are enlarged, plotly figures are
     /// re-rendered at the box's pixel size) and never truncate text.
     pub popout: bool,
+    /// The part of an image to show in the popout.
+    pub view: View,
 }
 
 fn render_output(o: &Output, width: u16, ctx: &mut OutputCtx) -> Rendered {
@@ -277,7 +279,7 @@ fn render_output(o: &Output, width: u16, ctx: &mut OutputCtx) -> Rendered {
     } else {
         ctx.cfg.max_image_rows
     };
-    render_output_in(o, Box { width, max_rows, popout: false }, ctx)
+    render_output_in(o, Box { width, max_rows, popout: false, view: View { zoom: 1.0, cx: 0.5, cy: 0.5 } }, ctx)
 }
 
 pub fn render_output_in(o: &Output, bx: Box, ctx: &mut OutputCtx) -> Rendered {
@@ -320,7 +322,7 @@ pub fn sized_key(hash: u64, cols: u16, rows: u16) -> u64 {
 fn render_media(data: &Media, bx: Box, ctx: &mut OutputCtx) -> Rendered {
     let tab = ctx.cfg.tab_width;
     let wrap = ctx.cfg.wrap;
-    let Box { width, max_rows, popout } = bx;
+    let Box { width, max_rows, popout, view } = bx;
     let w = width as usize;
     // Figures are sized to the box the protocol can actually draw.
     let (width, max_rows) = ctx.images.clamp_box(width, max_rows);
@@ -344,8 +346,9 @@ fn render_media(data: &Media, bx: Box, ctx: &mut OutputCtx) -> Rendered {
     }
     let store_image = |images: &mut ImageStore, hash: u64, bytes: Vec<u8>| -> Option<(u64, u16, u16)> {
         if popout {
-            let key = sized_key(hash, width, max_rows);
-            images.ensure_fit(key, bytes, width, max_rows, true).map(|(c, r)| (key, c, r))
+            let view_bits = [view.zoom, view.cx, view.cy].map(|f| f.to_bits().to_le_bytes()).concat();
+            let key = sized_key(hash ^ hash_bytes(&view_bits), width, max_rows);
+            images.ensure_fit(key, bytes, width, max_rows, Some(view)).map(|(c, r)| (key, c, r))
         } else {
             images.ensure_bytes(hash, bytes, width, max_rows).map(|(c, r)| (hash, c, r))
         }
