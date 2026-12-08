@@ -521,3 +521,11 @@ fn fuzz_never_panics() {
         }
     }
 }
+
+#[test]
+fn inspection_keys_ask_the_notebook() {
+    let mut v = load("f|oo()");
+    feed(&mut v, "gdgrK<C-t>");
+    assert_eq!(v.take_requests(), vec![Request::Definition, Request::References, Request::Peek, Request::JumpBack]);
+    assert_eq!(show(&v), "f|oo()");
+}

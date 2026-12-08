@@ -30,6 +30,7 @@ editing inside cells, Jupyter-style commands around them, and your figures inlin
 - 🖱️ Interactive plotly figures in the `z` output popout
 - 🤖 Built-in Claude assistant on your Claude Code login: chat about a cell or its output, review edits as inline diffs
 - 🔍 Command palette, fuzzy file picker with preview, kernel picker
+- 🧭 Go to definition, references and peek in Python cells (jedi from the kernel's environment)
 - 🎨 Twelve built-in themes, or import your Neovim colorscheme
 
 ## ⚡️ Requirements
@@ -80,6 +81,7 @@ Press `?` in saturn for the full list. The essentials:
 | `z` | output popout | `Ctrl+P` | command palette |
 | `u` / `Ctrl+R` | undo / redo | `Ctrl+S` / `q` | save / quit |
 | `Ctrl+L` | assistant panel | `Ctrl+G` | ask for a change to this cell |
+| `gd` / `gr` | in a cell: definition / references | `K` / `Ctrl+T` | in a cell: peek / jump back |
 
 ## 🤖 Assistant
 

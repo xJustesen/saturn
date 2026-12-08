@@ -14,6 +14,7 @@ pub mod layout;
 pub mod notebook_view;
 pub mod overlay;
 pub mod popout;
+pub mod source_view;
 pub mod status_bar;
 pub mod text;
 
@@ -47,6 +48,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let App { theme, overlay, .. } = app;
         let Some(Overlay::Files(p)) = overlay else { return };
         file_picker::render(buf, main, p, theme);
+        return;
+    }
+    // A file opened by `gd` covers the notebook too.
+    if matches!(&app.overlay, Some(Overlay::Source(v)) if v.full) {
+        status_bar::render(buf, status, app);
+        let App { theme, overlay, .. } = app;
+        let Some(Overlay::Source(v)) = overlay else { return };
+        source_view::render(buf, main, v, theme);
         return;
     }
     if let Screen::Dashboard(d) = &app.screen {

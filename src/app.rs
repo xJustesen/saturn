@@ -25,6 +25,7 @@ use crate::vim::Request;
 use crate::files::projects::Project;
 use crate::files::{FileEntry, PickerPrefs};
 use crate::files::preview::{PreviewWorker, UiColors};
+use crate::inspect::{self, Inspector, Location};
 use crate::ai::{AiCommand, AiConfig, AiEvent, AiHandle, Image, Permission, ToolContent, TurnOutcome, context, tools};
 use crate::kernel::{KernelCommand, KernelEvent, KernelHandle, KernelStatus, ReplyStatus, startup};
 use crate::keymap::{self, Key, KeyAction};
@@ -49,6 +50,7 @@ use crate::ui::overlay::{
     PaletteState, PromptKind, PromptState,
 };
 use crate::ui::popout::{PopoutAction, PopoutState};
+use crate::ui::source_view::{SourceAction, SourceView};
 
 pub enum AppEvent {
     Terminal(Event),
@@ -63,6 +65,8 @@ pub enum AppEvent {
     /// A frame (or the failure) of the popout's interactive plotly figure.
     /// The frame is a base64 PNG.
     PlotlyLive { sid: u64, result: Result<String, String> },
+    /// An answer from the code inspection sidecar; without an id, it stopped.
+    Inspect { id: Option<u64>, result: Result<inspect::Reply, String> },
     Kernelspecs(Vec<KernelspecDir>),
     /// From the files picker's scanner and preview worker.
     Files(crate::files::FilesEvent),
@@ -145,6 +149,11 @@ pub struct App {
     pub cache: RenderCache,
     pub images: ImageStore,
     pub plotly: PlotlySidecar,
+    inspector: Inspector,
+    /// The code inspection request whose answer is awaited.
+    inspect_wait: Option<(u64, inspect::Op)>,
+    /// Where each `gd` started, for `Ctrl+T`.
+    jumps: Vec<(CellId, crate::vim::Pos)>,
     pub kernel: Option<KernelHandle>,
     /// The assistant's `claude` process, once something has started it.
     pub ai: Option<AiHandle>,
@@ -241,6 +250,9 @@ impl App {
             cache: RenderCache::default(),
             images,
             plotly,
+            inspector: Inspector::new(tx.clone()),
+            inspect_wait: None,
+            jumps: Vec::new(),
             kernel: None,
             ai: None,
             ai_session: None,
@@ -573,6 +585,10 @@ impl App {
                 self.persist_plotly_pngs();
                 self.cache.invalidate_all();
                 self.layout.invalidate_all();
+                self.dirty_ui = true;
+            }
+            AppEvent::Inspect { id, result } => {
+                self.on_inspect(id, result);
                 self.dirty_ui = true;
             }
             AppEvent::PlotlyFatal(reason) => {
@@ -1571,8 +1587,106 @@ impl App {
                 Request::Save => self.dispatch(Command::Save),
                 Request::Leave => self.leave_edit(),
                 Request::Message(m) => self.flash(m),
+                Request::Definition => self.inspect(inspect::Op::Definition),
+                Request::References => self.inspect(inspect::Op::References),
+                Request::Peek => self.inspect(inspect::Op::Peek),
+                Request::JumpBack => self.jump_back(),
             }
         }
+    }
+
+    // ----- code inspection ----------------------------------------------------
+
+    /// Ask the sidecar about the name under the cursor of the cell in edit.
+    fn inspect(&mut self, op: inspect::Op) {
+        let Some(kernel) = self.kernel.as_ref().filter(|k| k.language == "python") else {
+            self.flash("code inspection needs a Python kernel");
+            return;
+        };
+        let Some(python) = kernel.spec.kernelspec.argv.first().cloned() else { return };
+        let cell = self.focused;
+        let Some(cur) = self.nb.cells.get(cell).and_then(|c| c.editor.as_ref()).map(|ed| ed.vim.cur) else { return };
+        if self.nb.cells[cell].kind != CellKind::Code {
+            return;
+        }
+        let cells: Vec<(usize, String)> = self
+            .nb
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.kind == CellKind::Code)
+            .map(|(i, c)| (i, c.text()))
+            .collect();
+        let at = inspect::Cursor { cell, row: cur.row, col: cur.col };
+        let id = self.inspector.request(&python, op, &cells, at, &self.cwd());
+        self.inspect_wait = Some((id, op));
+    }
+
+    fn on_inspect(&mut self, id: Option<u64>, result: Result<inspect::Reply, String>) {
+        let Some((want, op)) = self.inspect_wait else { return };
+        if id.is_some_and(|id| id != want) {
+            return;
+        }
+        self.inspect_wait = None;
+        match result {
+            Err(e) => self.flash_err(format!("code inspection: {e}")),
+            Ok(inspect::Reply::Peek(None)) => self.flash("nothing known about this name"),
+            Ok(inspect::Reply::Peek(Some(p))) => {
+                self.overlay = Some(Overlay::Source(SourceView::peek(p, &self.theme, self.cfg.tab_width)));
+            }
+            Ok(inspect::Reply::Locations(locs)) if locs.is_empty() => self.flash("nothing found"),
+            Ok(inspect::Reply::Locations(mut locs)) if op == inspect::Op::Definition => {
+                self.goto_location(locs.swap_remove(0));
+            }
+            Ok(inspect::Reply::Locations(locs)) => {
+                let items = locs
+                    .into_iter()
+                    .map(|l| PaletteItem { label: l.text.clone(), detail: l.label(), data: ItemData::Location(l) })
+                    .collect();
+                self.overlay = Some(Overlay::Palette(PaletteState::new(PaletteKind::References, "References", items)));
+            }
+        }
+    }
+
+    /// Put the cursor on a place in the notebook, or show the file it is in.
+    fn goto_location(&mut self, loc: Location) {
+        let Some(idx) = loc.cell else {
+            let Some(path) = &loc.path else { return };
+            match SourceView::file(path, loc.row, &self.theme, self.cfg.tab_width) {
+                Ok(view) => self.overlay = Some(Overlay::Source(view)),
+                Err(e) => self.flash_err(format!("{}: {e}", path.display())),
+            }
+            return;
+        };
+        if let Some(cell) = self.nb.cells.get(self.focused)
+            && let Some(ed) = &cell.editor
+        {
+            self.jumps.push((cell.id.clone(), ed.vim.cur));
+        }
+        self.edit_at(idx, loc.row, loc.col);
+    }
+
+    fn jump_back(&mut self) {
+        let Some((id, pos)) = self.jumps.pop() else {
+            self.flash("no jump to go back to");
+            return;
+        };
+        if let Some(idx) = self.nb.cells.iter().position(|c| c.id == id) {
+            self.edit_at(idx, pos.row, pos.col);
+        }
+    }
+
+    /// Edit cell `idx` in normal mode with the cursor at `row`, `col`.
+    fn edit_at(&mut self, idx: usize, row: usize, col: usize) {
+        if idx != self.focused || self.mode != Mode::Edit {
+            self.leave_edit();
+            self.set_focus(idx);
+            self.enter_edit(false);
+        }
+        if let Some(ed) = self.nb.cells.get_mut(self.focused).and_then(|c| c.editor.as_mut()) {
+            ed.set_cursor(row, col);
+        }
+        self.scroll_to_cursor();
     }
 
     fn on_overlay_key(&mut self, key: KeyEvent) {
@@ -1583,6 +1697,14 @@ impl App {
                     self.overlay = None;
                 }
             }
+            Overlay::Source(v) => match v.handle_key(key) {
+                SourceAction::None => {}
+                SourceAction::Close => self.overlay = None,
+                SourceAction::Goto(loc) => {
+                    self.overlay = None;
+                    self.goto_location(loc);
+                }
+            },
             Overlay::Popout(p) => {
                 let n = self.nb.cells.get(p.cell).map(|c| c.outputs.len()).unwrap_or(0);
                 if let PopoutAction::Close = p.handle_key(key, n) {
@@ -2819,6 +2941,7 @@ impl App {
             ItemData::Model(model) => self.set_ai_model(model),
             ItemData::Effort(effort) => self.set_ai_effort(effort),
             ItemData::Project(path) => self.open_file_picker(path, None),
+            ItemData::Location(loc) => self.goto_location(loc),
             ItemData::Kernel(i) => {
                 let spec = self.kernelspecs.as_ref().and_then(|s| s.get(i)).cloned();
                 if let Some(spec) = spec {
