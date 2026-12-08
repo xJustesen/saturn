@@ -28,7 +28,7 @@ pub enum Overlay {
     /// `gt`: every cell on one row; drawn by [`crate::ui::cell_picker`].
     Cells(CellPickerState),
     /// Drawn by [`crate::ui::popout`], not here.
-    Popout(PopoutState),
+    Popout(Box<PopoutState>),
     /// `Ctrl+O`: drawn by [`crate::ui::file_picker`], not here.
     Files(Box<FilePickerState>),
     /// `K` peek, or a file `gd` opened: drawn by [`crate::ui::source_view`].

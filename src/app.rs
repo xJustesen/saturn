@@ -2401,7 +2401,7 @@ impl App {
             return;
         }
         let output = PopoutState::default_output(cell);
-        self.overlay = Some(Overlay::Popout(PopoutState::new(idx, cell.id.clone(), output, self.cfg.wrap)));
+        self.overlay = Some(Overlay::Popout(Box::new(PopoutState::new(idx, cell.id.clone(), output, self.cfg.wrap))));
     }
 
     fn close_popout(&mut self) {

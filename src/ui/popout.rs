@@ -12,7 +12,7 @@ use ratatui_image::sliced::{SignedPosition, SlicedImage};
 
 use crate::config::Config;
 use crate::notebook::{Cell, CellId, Output};
-use crate::render::image::{ImageState, ImageStore};
+use crate::render::image::{ImageState, ImageStore, View};
 use crate::render::kitty::FrameStream;
 use crate::render::plotly::{LiveInput, PlotlySidecar};
 use crate::render::{self, Box as RenderBox, OutputCtx, Rendered};
@@ -23,6 +23,11 @@ const MARGIN_X: u16 = 2;
 const MARGIN_Y: u16 = 1;
 /// Page pixels scrolled per wheel notch in a live figure.
 const WHEEL_STEP: f64 = 100.0;
+/// Enlargement per zoom step of a static image, and the most steps.
+const ZOOM_FACTOR: f64 = 1.5;
+const MAX_ZOOM: u8 = 8;
+/// Part of the visible image that one pan key moves it by.
+const PAN_STEP: f64 = 0.25;
 
 /// An interactive plotly figure: a page in the sidecar's browser that mouse
 /// input is forwarded to, shown as a stream of frames.
@@ -63,6 +68,13 @@ pub struct PopoutState {
     view_cols: usize,
     content_cols: usize,
     live: Option<Live>,
+    /// Zoom steps into a static image, and the point of it (as fractions of
+    /// its size) at the centre of the view.
+    zoom: u8,
+    center: (f64, f64),
+    /// Key and cell size of the image on screen, which stays up while another
+    /// view of it is encoded.
+    shown: Option<(u64, u16, u16)>,
 }
 
 pub enum PopoutAction {
@@ -86,6 +98,9 @@ impl PopoutState {
             view_cols: 1,
             content_cols: 0,
             live: None,
+            zoom: 0,
+            center: (0.5, 0.5),
+            shown: None,
         }
     }
 
@@ -251,14 +266,37 @@ impl PopoutState {
             .unwrap_or(0)
     }
 
+    fn view(&self) -> View {
+        View { zoom: ZOOM_FACTOR.powi(i32::from(self.zoom)), cx: self.center.0, cy: self.center.1 }
+    }
+
+    /// Zoom a static image to `zoom` steps and move the view by (`dx`, `dy`)
+    /// pan steps, keeping it inside the image.
+    fn set_view(&mut self, zoom: u8, dx: f64, dy: f64) {
+        self.zoom = zoom.min(MAX_ZOOM);
+        let visible = 1.0 / self.view().zoom;
+        let clamp = |c: f64, d: f64| (c + d * PAN_STEP * visible).clamp(visible / 2.0, 1.0 - visible / 2.0);
+        self.center = (clamp(self.center.0, dx), clamp(self.center.1, dy));
+        self.cached = None;
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent, n_outputs: usize) -> PopoutAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let image = self.live.is_none() && matches!(self.cached, Some((.., Rendered::Image { .. })));
+        let zoomed = self.zoom > 0;
         let page = self.view_rows.saturating_sub(1).max(1);
         let half = (self.view_rows / 2).max(1);
         let max_scroll = self.content_rows.saturating_sub(self.view_rows);
         let max_h = self.content_cols.saturating_sub(self.view_cols);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('z') | KeyCode::Enter => return PopoutAction::Close,
+            KeyCode::Char('+') | KeyCode::Char('=') if image => self.set_view(self.zoom + 1, 0.0, 0.0),
+            KeyCode::Char('-') if image => self.set_view(self.zoom.saturating_sub(1), 0.0, 0.0),
+            KeyCode::Char('0') if zoomed => self.set_view(0, 0.0, 0.0),
+            KeyCode::Char('h') | KeyCode::Left if zoomed && !ctrl => self.set_view(self.zoom, -1.0, 0.0),
+            KeyCode::Char('l') | KeyCode::Right if zoomed && !ctrl => self.set_view(self.zoom, 1.0, 0.0),
+            KeyCode::Char('k') | KeyCode::Up if zoomed && !ctrl => self.set_view(self.zoom, 0.0, -1.0),
+            KeyCode::Char('j') | KeyCode::Down if zoomed && !ctrl => self.set_view(self.zoom, 0.0, 1.0),
             KeyCode::Char('j') | KeyCode::Down if !ctrl => self.scroll = (self.scroll + 1).min(max_scroll),
             KeyCode::Char('k') | KeyCode::Up if !ctrl => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::Char('d') if ctrl => self.scroll = (self.scroll + half).min(max_scroll),
@@ -291,6 +329,9 @@ impl PopoutState {
             self.scroll = 0;
             self.hscroll = 0;
             self.cached = None;
+            self.zoom = 0;
+            self.center = (0.5, 0.5);
+            self.shown = None;
         }
     }
 
@@ -345,7 +386,8 @@ pub fn render(buf: &mut Buffer, area: Rect, p: &mut PopoutState, cell: Option<&C
             p.output = p.output.min(c.outputs.len() - 1);
             let o = &c.outputs[p.output];
             let label = output_label(o, ctx.plotly.usable());
-            let title = format!(" cell {} · output {}/{} · {} ", p.cell + 1, p.output + 1, c.outputs.len(), label);
+            let zoom = if p.zoom > 0 { format!("· {:.0}% ", p.view().zoom * 100.0) } else { String::new() };
+            let title = format!(" cell {} · output {}/{} · {} {zoom}", p.cell + 1, p.output + 1, c.outputs.len(), label);
             (title, Some(o))
         }
         _ => (format!(" cell {} · no outputs ", p.cell + 1), None),
@@ -358,8 +400,11 @@ pub fn render(buf: &mut Buffer, area: Rect, p: &mut PopoutState, cell: Option<&C
             jupyter_protocol::MediaType::Plotly(v) => Some(v),
             _ => None,
         }));
+    let image = body.and_then(|o| o.media()).and_then(render::richest).is_some_and(is_figure);
     let hint = if live_fig.is_some() {
         " mouse: hover · click · drag to zoom · double-click resets  Tab next output  Esc close "
+    } else if image {
+        " +/- zoom  h/j/k/l pan  0 reset  Tab next output  Esc close "
     } else {
         " j/k scroll  h/l pan  w wrap  Tab next output  Esc close "
     };
@@ -409,14 +454,21 @@ pub fn render(buf: &mut Buffer, area: Rect, p: &mut PopoutState, cell: Option<&C
         let mut cfg = ctx.cfg.clone();
         cfg.wrap = p.wrap;
         let mut octx = OutputCtx { cfg: &cfg, theme, images: ctx.images, plotly: ctx.plotly, expanded: true };
-        let bx = RenderBox { width: inner.width, max_rows: inner.height, popout: true };
+        let bx = RenderBox { width: inner.width, max_rows: inner.height, popout: true, view: p.view() };
         let rendered = render::render_output_in(o, bx, &mut octx);
         if let Rendered::Image { hash, .. } = &rendered
             && !p.image_keys.contains(hash)
         {
             p.image_keys.push(*hash);
         }
-        p.cached = Some((key, inner.width, inner.height, rendered));
+        let keep = [p.shown.map(|s| s.0), if let Rendered::Image { hash, .. } = &rendered { Some(*hash) } else { None }];
+        // A view that was left before it reached the screen is not kept.
+        if let Some((.., Rendered::Image { hash: old, .. })) = p.cached.replace((key, inner.width, inner.height, rendered))
+            && !keep.contains(&Some(old))
+        {
+            ctx.images.remove(old);
+            p.image_keys.retain(|k| *k != old);
+        }
     }
     let Some((_, _, _, rendered)) = &p.cached else { return };
 
@@ -449,9 +501,22 @@ pub fn render(buf: &mut Buffer, area: Rect, p: &mut PopoutState, cell: Option<&C
             p.content_cols = 0;
             p.scroll = 0;
             p.hscroll = 0;
-            let x = inner.width.saturating_sub(*cols) / 2;
-            let y = inner.height.saturating_sub(*rows) / 2;
-            match ctx.images.get(*hash).map(|e| &e.state) {
+            let state = ctx.images.get(*hash).map(|e| &e.state);
+            let pending = matches!(state, Some(ImageState::Pending));
+            if matches!(state, Some(ImageState::Ready(_)))
+                && let Some((old, ..)) = p.shown.replace((*hash, *cols, *rows))
+                && old != *hash
+            {
+                ctx.images.remove(old);
+                p.image_keys.retain(|k| *k != old);
+            }
+            let (hash, cols, rows) = match p.shown {
+                Some(shown) if pending => shown,
+                _ => (*hash, *cols, *rows),
+            };
+            let x = inner.width.saturating_sub(cols) / 2;
+            let y = inner.height.saturating_sub(rows) / 2;
+            match ctx.images.get(hash).map(|e| &e.state) {
                 Some(ImageState::Ready(proto)) => {
                     let pos = SignedPosition { x: x as i16, y: y as i16 };
                     SlicedImage::new(proto, pos).render(inner, buf);
