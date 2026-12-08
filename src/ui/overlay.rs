@@ -12,11 +12,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget, Wrap};
 
 use crate::commands::Command;
+use crate::inspect::Location;
 use crate::theme::Theme;
 use crate::ui::cell_picker::CellPickerState;
 use crate::ui::file_picker::FilePickerState;
 use crate::ui::fuzzy::Fuzzy;
 use crate::ui::popout::PopoutState;
+use crate::ui::source_view::SourceView;
 
 pub enum Overlay {
     Palette(PaletteState),
@@ -29,6 +31,8 @@ pub enum Overlay {
     Popout(PopoutState),
     /// `Ctrl+O`: drawn by [`crate::ui::file_picker`], not here.
     Files(Box<FilePickerState>),
+    /// `K` peek, or a file `gd` opened: drawn by [`crate::ui::source_view`].
+    Source(SourceView),
 }
 
 impl Overlay {
@@ -46,7 +50,7 @@ impl Overlay {
             }
             Overlay::Files(p) => p.push_query(text.trim()),
             Overlay::Prompt(p) => p.value.push_str(text.trim_end_matches(['\n', '\r'])),
-            Overlay::Confirm(_) | Overlay::Help | Overlay::Popout(_) => {}
+            Overlay::Confirm(_) | Overlay::Help | Overlay::Popout(_) | Overlay::Source(_) => {}
         }
     }
 }
@@ -95,6 +99,8 @@ pub enum ItemData {
     Model(String),
     /// A reasoning effort for the assistant panel ("default" is the CLI's).
     Effort(String),
+    /// A reference found by `gr`.
+    Location(Location),
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +118,8 @@ pub enum PaletteKind {
     Projects,
     /// The assistant's model and effort pickers.
     Assistant,
+    /// `gr`: the references to a name.
+    References,
 }
 
 pub struct PaletteState {
@@ -213,7 +221,7 @@ impl PaletteState {
     }
 }
 
-fn centered(area: Rect, width_pct: u16, max_height: u16) -> Rect {
+pub fn centered(area: Rect, width_pct: u16, max_height: u16) -> Rect {
     let w = (area.width * width_pct / 100).clamp(20.min(area.width), area.width);
     let h = max_height.min(area.height);
     let x = area.x + (area.width - w) / 2;
@@ -228,11 +236,12 @@ pub fn render(buf: &mut Buffer, area: Rect, overlay: &mut Overlay, theme: &Theme
         Overlay::Confirm(c) => render_confirm(buf, area, c, theme),
         Overlay::Help => render_help(buf, area, theme),
         Overlay::Cells(p) => crate::ui::cell_picker::render(buf, area, p, theme),
+        Overlay::Source(v) => crate::ui::source_view::render(buf, area, v, theme),
         Overlay::Popout(_) | Overlay::Files(_) => {}
     }
 }
 
-fn float_block(theme: &Theme, border: Color) -> Block<'static> {
+pub fn float_block(theme: &Theme, border: Color) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -315,6 +324,8 @@ NOTEBOOK (command mode)            CELL EDITING
   a / b          insert above/below   motions, text objects, registers,
   dd / x / c     delete / cut / copy  visual modes, . repeat, macros,
                                       / ? * # search, :s, gc comments
+                                      gd definition · gr references
+                                      K peek · Ctrl+T jump back
                                     RUN
   v / V          paste below/above    Shift+Enter  run & advance
   Ctrl+K / J     move cell up/down    Ctrl+Enter   run

@@ -147,6 +147,13 @@ impl CellEditor {
         self.sync();
     }
 
+    /// Put the cursor at `row`, `col`, or the nearest place the text has.
+    pub fn set_cursor(&mut self, row: usize, col: usize) {
+        let row = row.min(self.vim.text.len() - 1);
+        self.vim.cur = vim::Pos { row, col: col.min(self.vim.text[row].len().saturating_sub(1)) };
+        self.sync();
+    }
+
     pub fn cursor_to_start(&mut self) {
         self.vim.cur = vim::Pos::default();
         self.sync();

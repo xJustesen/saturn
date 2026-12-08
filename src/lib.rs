@@ -6,6 +6,7 @@ pub mod commands;
 pub mod config;
 pub mod editor;
 pub mod files;
+pub mod inspect;
 pub mod keymap;
 pub mod kernel;
 pub mod notebook;

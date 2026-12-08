@@ -10,7 +10,7 @@
 set -euo pipefail
 
 base="${1:-origin/main}"
-code_paths=(src assets/themes assets/plotly_sidecar.py Cargo.toml Cargo.lock)
+code_paths=(src assets/themes assets/plotly_sidecar.py assets/inspect_sidecar.py Cargo.toml Cargo.lock)
 
 version_at() { # version_at <ref|""> — "" reads the working tree
     local toml

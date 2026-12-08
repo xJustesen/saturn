@@ -181,12 +181,21 @@ impl Mode {
     }
 }
 
-/// Something the editor asks the notebook to do (`:w`, `:q`, `ZZ`, errors).
+/// Something the editor asks the notebook to do (`:w`, `:q`, `ZZ`, errors,
+/// code inspection of the name under the cursor).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Save,
     Leave,
     Message(String),
+    /// `gd`
+    Definition,
+    /// `gr`
+    References,
+    /// `K`
+    Peek,
+    /// `Ctrl+T`: back to where the last `gd` started.
+    JumpBack,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -946,6 +955,10 @@ impl Vim {
                 return self.join(cur.row, n.max(2) - 1, false);
             }
             'p' | 'P' if !self.mode.is_visual() => return self.put(c == 'p', n, true),
+            'd' | 'r' if !self.mode.is_visual() && self.pend.op.is_none() => {
+                self.pend.clear();
+                return self.requests.push(if c == 'd' { Request::Definition } else { Request::References });
+            }
             _ => MRes::Fail,
         };
         match m {
@@ -1208,6 +1221,10 @@ impl Vim {
             }
             K::Char('o') => self.open_line(true),
             K::Char('O') => self.open_line(false),
+            K::Char('K') | K::Ctrl('t') => {
+                self.pend.clear();
+                self.requests.push(if k == K::Char('K') { Request::Peek } else { Request::JumpBack });
+            }
             K::Char('x') | K::Delete => self.apply_op(Op::Delete, chars(cur.col, (cur.col + n).min(len))),
             K::Char('X') => self.apply_op(Op::Delete, chars(cur.col.saturating_sub(n), cur.col)),
             K::Char('D') => self.apply_op(Op::Delete, chars(cur.col, len)),
