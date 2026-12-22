@@ -7,7 +7,7 @@ use std::sync::Once;
 use std::time::Duration;
 
 use saturn::ai::{
-    AiCommand, AiConfig, AiEvent, AiHandle, Image, Permission, PermissionRequest, ToolContent,
+    AiCommand, AiConfig, AiEvent, AiHandle, Image, Permission, PermissionRequest, Provider, ToolContent,
     ToolSpec, TurnOutcome,
 };
 use saturn::app::AppEvent;
@@ -51,7 +51,7 @@ impl Fake {
         if let Some(session) = session {
             std::fs::write(dir.join("fake_claude_session.jsonl"), session).unwrap();
         }
-        let mut config = AiConfig::new(dir.clone());
+        let mut config = AiConfig::new(Provider::Claude, dir.clone());
         setup(&mut config, &dir);
         let (tx, rx) = mpsc::unbounded_channel();
         let handle = AiHandle::spawn(config, tx);
@@ -85,7 +85,7 @@ impl Fake {
 
     async fn next(&mut self) -> AiEvent {
         match tokio::time::timeout(TIMEOUT, self.rx.recv()).await {
-            Ok(Some(AppEvent::Ai(ev))) => ev,
+            Ok(Some(AppEvent::Ai(_, ev))) => ev,
             Ok(Some(_)) => panic!("an event that is not from the assistant"),
             Ok(None) => panic!("the client hung up"),
             Err(_) => panic!("no event within {TIMEOUT:?}"),

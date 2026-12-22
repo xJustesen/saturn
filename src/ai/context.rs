@@ -6,6 +6,7 @@ use jupyter_protocol::{Media, MediaType};
 use crate::ai::Image;
 use crate::notebook::{Cell, CellKind, Notebook, Output, StreamName};
 use crate::render::html;
+use crate::ui::chat::Item;
 use crate::ui::text::clean_text;
 
 /// Longest text kept from one output: the head and the tail survive.
@@ -242,6 +243,42 @@ to execute code and see the results. Edits, new cells and deletions are shown to
 that they accept or reject, so make the change with the tool rather than pasting the code into the chat, and say in \
 a sentence what you proposed. Cells are numbered from 1; the numbers shift when cells are added or removed.";
 
+/// Longest conversation handed over to another subscription; the end survives.
+const MAX_HANDOFF_CHARS: usize = 40_000;
+
+/// The panel's conversation so far, for an assistant that takes it over from
+/// another vendor's. The last user message is left out: it is sent again.
+pub fn handoff(items: &[Item]) -> String {
+    let last = items.iter().rposition(|i| matches!(i, Item::User(_))).unwrap_or(items.len());
+    let text = |items: &[Item]| {
+        let lines = items.iter().filter_map(|item| match item {
+            Item::User(t) => Some(format!("User: {t}")),
+            Item::Assistant(t) => Some(format!("Assistant: {t}")),
+            Item::Tool { name, detail, .. } => Some(format!("[used {name} {detail}]")),
+            Item::Notice { .. } => None,
+        });
+        lines.collect::<Vec<_>>().join("\n\n")
+    };
+    let before = text(&items[..last]);
+    let partial = text(items.get(last + 1..).unwrap_or_default());
+    let mut out = String::new();
+    if !before.is_empty() {
+        let skip = before.chars().count().saturating_sub(MAX_HANDOFF_CHARS);
+        let before: String = before.chars().skip(skip).collect();
+        out.push_str(&format!(
+            "You take over this conversation from another assistant. What was said so far:\n\
+             <conversation>\n{before}\n</conversation>\n\n"
+        ));
+    }
+    if !partial.is_empty() {
+        out.push_str(&format!(
+            "Another assistant began to answer the message below and was cut off. Carry on from there:\n\
+             <partial-answer>\n{partial}\n</partial-answer>\n\n"
+        ));
+    }
+    out
+}
+
 /// What the lean process behind the inline prompt is told.
 pub const INLINE_PROMPT: &str = "\
 You are the inline editor of saturn, a terminal Jupyter notebook. Each message shows one notebook cell in a \
@@ -261,6 +298,18 @@ mod tests {
 
     fn media(types: Vec<MediaType>) -> Media {
         Media { content: types }
+    }
+
+    #[test]
+    fn a_handoff_carries_the_conversation_and_the_cut_off_answer() {
+        let user = |t: &str| Item::User(t.into());
+        let said = |t: &str| Item::Assistant(t.into());
+        let notice = Item::Notice { text: "limit".into(), error: false };
+        assert_eq!(handoff(&[user("only")]), "");
+        let text = handoff(&[user("one"), said("two"), user("again"), said("half"), notice]);
+        assert!(text.contains("User: one\n\nAssistant: two\n</conversation>"), "{text}");
+        assert!(text.contains("<partial-answer>\nAssistant: half\n</partial-answer>"), "{text}");
+        assert!(!text.contains("again") && !text.contains("limit"), "{text}");
     }
 
     #[test]

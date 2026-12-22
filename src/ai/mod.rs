@@ -1,22 +1,27 @@
 //! The built-in assistant's backend: saturn drives the user's own installed,
-//! logged-in `claude` CLI as a long-lived child process and speaks its
-//! stream-json protocol on stdin/stdout, so the assistant runs on the Claude
-//! subscription with no API key. The UI only sees `AiCommand`/`AiEvent`.
+//! logged-in agent CLI as a long-lived child process and speaks its JSON-lines
+//! protocol on stdin/stdout, so the assistant runs on that vendor's
+//! subscription with no API key. The UI only sees `AiCommand`/`AiEvent`, which
+//! are the same for every [`Provider`]: `client` is Claude Code, `codex` is
+//! Codex. A new vendor is a `Provider` variant and a `client::Protocol`.
 //!
-//! Saturn's own tools are served in-band: the CLI sends MCP JSON-RPC as
+//! Saturn's own tools are served in-band. The `claude` CLI sends MCP JSON-RPC as
 //! control requests on stdout and the client answers on stdin. `initialize`
 //! and `tools/list` are answered here from `AiConfig::tools`; a `tools/call`
 //! becomes `AiEvent::ToolCall` for the host to answer with
 //! `AiCommand::ToolReply`. Permission prompts for the CLI's own tools arrive
 //! the same way as `AiEvent::PermissionRequest`.
 
+pub mod auto;
 pub mod client;
+pub mod codex;
 pub mod context;
 pub mod proto;
 pub mod tools;
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
@@ -24,6 +29,34 @@ use tokio::task::JoinHandle;
 use crate::app::AppEvent;
 
 pub use proto::Usage;
+
+/// A subscription the assistant can run on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Claude,
+    Codex,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 2] = [Provider::Claude, Provider::Codex];
+
+    /// Its name in the config file and the UI, which is also its program.
+    pub fn name(self) -> &'static str {
+        match self {
+            Provider::Claude => "claude",
+            Provider::Codex => "codex",
+        }
+    }
+
+    /// How to get past `AiEvent::NotLoggedIn`.
+    pub fn login_hint(self) -> &'static str {
+        match self {
+            Provider::Claude => "run `claude` in a terminal and use /login",
+            Provider::Codex => "run `codex login` in a terminal",
+        }
+    }
+}
 
 /// The CLI release the control protocol was recorded and verified against.
 /// Older releases are untested; `version_supported` says which side a given
@@ -91,8 +124,9 @@ pub enum ToolContent {
 /// How to start the CLI.
 #[derive(Debug, Clone)]
 pub struct AiConfig {
-    /// The program to run. `SATURN_CLAUDE_BIN` overrides it (tests point it
-    /// at `scripts/fake_claude.py`).
+    pub provider: Provider,
+    /// The program to run. `SATURN_CLAUDE_BIN` or `SATURN_CODEX_BIN` overrides
+    /// it (tests point them at the fakes in `scripts/`).
     pub command: String,
     /// Working directory: the notebook's project root, so the project's
     /// `CLAUDE.md`, skills and settings apply.
@@ -112,8 +146,7 @@ pub struct AiConfig {
     /// Also load the user's own MCP servers. Off by default: start is faster
     /// without them.
     pub user_mcp: bool,
-    /// Keep `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` in the child's
-    /// environment. Off by default, because a key always wins over the
+    /// Keep the vendor's API key variables in the child's environment. Off by default, because a key always wins over the
     /// subscription login.
     pub use_api_key: bool,
     /// The tools of the in-band MCP server.
@@ -126,9 +159,10 @@ pub struct AiConfig {
 }
 
 impl AiConfig {
-    pub fn new(cwd: PathBuf) -> Self {
+    pub fn new(provider: Provider, cwd: PathBuf) -> Self {
         AiConfig {
-            command: "claude".to_string(),
+            provider,
+            command: provider.name().to_string(),
             cwd,
             model: None,
             effort: None,
@@ -222,7 +256,15 @@ pub struct PermissionRequest {
 pub enum TurnOutcome {
     Completed,
     Interrupted,
+    /// The subscription's usage limit stopped the turn.
+    Limited(String),
     Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub description: String,
 }
 
 #[derive(Debug, Clone)]
@@ -234,6 +276,14 @@ pub enum AiEvent {
         model: Option<String>,
         session_id: String,
         version: Option<String>,
+    },
+    /// The models the account can use, for the model picker.
+    Models(Vec<ModelInfo>),
+    /// The subscription's included usage is spent, until `resets_at` (Unix
+    /// seconds) when the CLI knows it. A running turn may still complete, on
+    /// paid extra usage; one that cannot ends as `TurnOutcome::Limited`.
+    LimitReached {
+        resets_at: Option<u64>,
     },
     /// The next piece of the assistant's answer.
     TextDelta(String),
@@ -273,11 +323,11 @@ pub enum AiEvent {
         usage: Usage,
         cost: f64,
     },
-    /// The `claude` program is not installed (or not on `PATH`).
+    /// The CLI is not installed (or not on `PATH`).
     NotFound {
         command: String,
     },
-    /// The CLI has no login: the user must run `claude` and `/login`.
+    /// The CLI has no login; see `Provider::login_hint`.
     NotLoggedIn,
     /// The process ended on its own.
     Died {
@@ -296,15 +346,20 @@ impl AiHandle {
     /// Start the CLI; its events arrive as `AppEvent::Ai`. Spawning spends no
     /// tokens, so it can be done ahead of the first prompt.
     pub fn spawn(config: AiConfig, tx: UnboundedSender<AppEvent>) -> Self {
+        let provider = config.provider;
         Self::spawn_with(config, move |ev| {
-            let _ = tx.send(AppEvent::Ai(ev));
+            let _ = tx.send(AppEvent::Ai(provider, ev));
         })
     }
 
     /// Like `spawn`, with the events going to `sink`.
     pub fn spawn_with(config: AiConfig, sink: impl Fn(AiEvent) + Send + 'static) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(client::run(config, cmd_rx, Box::new(sink)));
+        let sink = Box::new(sink);
+        let task = match config.provider {
+            Provider::Claude => tokio::spawn(client::run_claude(config, cmd_rx, sink)),
+            Provider::Codex => tokio::spawn(codex::run(config, cmd_rx, sink)),
+        };
         AiHandle { cmd_tx, task }
     }
 

@@ -124,7 +124,10 @@ pub fn render(
     let left: Line = match (&p.note, p.busy) {
         (_, true) => Line::from(vec![
             Span::styled(SPINNER[spinner % SPINNER.len()], accent),
-            Span::styled(" claude is working   esc cancel", theme.muted()),
+            Span::styled(
+                format!(" {} is working   esc cancel", model.split(" · ").next().unwrap_or(model)),
+                theme.muted(),
+            ),
         ]),
         (Some((note, error)), _) => {
             let st = if *error {

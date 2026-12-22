@@ -1,4 +1,4 @@
-//! Smoke test of `AiHandle` against the real, logged-in `claude` CLI. It
+//! Smoke test of `AiHandle` against the real, logged-in CLIs. It
 //! spends a few subscription tokens, so it is ignored by default:
 //!
 //!     cargo test --test ai_real_cli -- --ignored --nocapture
@@ -9,18 +9,33 @@
 use std::time::{Duration, Instant};
 
 use saturn::ai::{
-    AiCommand, AiConfig, AiEvent, AiHandle, Permission, ToolContent, ToolSpec, TurnOutcome,
+    AiCommand, AiConfig, AiEvent, AiHandle, Permission, Provider, ToolContent, ToolSpec, TurnOutcome,
 };
 use serde_json::json;
 use tokio::sync::mpsc;
 
 #[tokio::test]
 #[ignore = "runs the real claude CLI and spends subscription tokens"]
-async fn a_turn_with_a_saturn_tool() {
-    let dir = std::env::temp_dir().join(format!("saturn-ai-real-{}", std::process::id()));
+async fn claude_calls_a_saturn_tool() {
+    a_turn_with_a_saturn_tool(Provider::Claude, Some("haiku"), None).await;
+}
+
+#[tokio::test]
+#[ignore = "runs the real codex CLI and spends subscription tokens"]
+async fn codex_calls_a_saturn_tool_and_again_when_resumed() {
+    let session = a_turn_with_a_saturn_tool(Provider::Codex, None, None).await;
+    let resumed = a_turn_with_a_saturn_tool(Provider::Codex, None, Some(session.clone())).await;
+    assert_eq!(resumed, session);
+}
+
+/// Returns the session's id.
+async fn a_turn_with_a_saturn_tool(provider: Provider, model: Option<&str>, resume: Option<String>) -> String {
+    let dir = std::env::temp_dir().join(format!("saturn-ai-real-{}-{}", provider.name(), std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut config = AiConfig::new(dir.clone());
-    config.model = Some("haiku".into());
+    let mut config = AiConfig::new(provider, dir.clone());
+    config.model = model.map(String::from);
+    config.effort = Some("low".into());
+    config.resume = resume;
     config.tools = vec![ToolSpec {
         name: "dummy".into(),
         description: "Echo the given text back.".into(),
@@ -33,6 +48,8 @@ async fn a_turn_with_a_saturn_tool() {
         let _ = tx.send(ev);
     });
     let mut sent = None;
+    let mut asked = false;
+    let mut session = String::new();
     let mut first_text = None;
     let mut called = false;
     let mut said = String::new();
@@ -51,8 +68,9 @@ async fn a_turn_with_a_saturn_tool() {
                     "ready after {:?}: version {version:?}, model {model:?}, session {session_id}",
                     spawned.elapsed()
                 );
+                session = session_id;
                 handle.send(AiCommand::Send {
-                    text: "Call the mcp__saturn__dummy tool with text \"ping\", then reply with exactly what it returned."
+                    text: "Call the dummy tool with text \"ping\", then reply with exactly what it returned."
                         .into(),
                     images: Vec::new(),
                 });
@@ -65,6 +83,7 @@ async fn a_turn_with_a_saturn_tool() {
                     p.tool_name,
                     sent.unwrap().elapsed()
                 );
+                asked = true;
                 handle.send(AiCommand::PermissionReply {
                     id: p.id,
                     decision: Permission::allow(),
@@ -111,6 +130,7 @@ async fn a_turn_with_a_saturn_tool() {
         }
     }
     println!("first text {first_text:?} after send: {said:?}");
+    assert!(asked, "a tool that is not allowed asks first");
     assert!(called, "the in-band tool was called");
     assert!(said.contains("pong from saturn"), "{said:?}");
     handle.send(AiCommand::Shutdown);
@@ -118,4 +138,5 @@ async fn a_turn_with_a_saturn_tool() {
         .await
         .expect("shutdown");
     let _ = std::fs::remove_dir_all(&dir);
+    session
 }

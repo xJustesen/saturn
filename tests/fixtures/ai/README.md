@@ -49,3 +49,9 @@ What the recordings established:
 - Without a login the turn "succeeds" with `is_error: true`,
   `terminal_reason: api_error` and the text `Not logged in · Please run /login`,
   and the process then exits with status 1.
+
+## Codex
+
+`codex/turn.jsonl` is `codex app-server` (codex-cli **0.177.4**) in the same row
+format, sanitised and without the notifications saturn ignores: the handshake,
+a dynamic tool call, and a patch whose approval was declined.

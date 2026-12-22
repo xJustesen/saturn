@@ -27,6 +27,10 @@ pub enum Incoming {
     Assistant(ChatMsg),
     User(ChatMsg),
     Result(ResultMsg),
+    RateLimitEvent {
+        #[serde(default)]
+        rate_limit_info: RateLimit,
+    },
     /// The CLI asks the host something: a permission, or an MCP call.
     ControlRequest(ControlRequest),
     /// The CLI's answer to a request the host sent.
@@ -237,6 +241,19 @@ pub struct ResultMsg {
     pub errors: Vec<String>,
     #[serde(default, rename = "modelUsage")]
     pub model_usage: HashMap<String, ModelUsage>,
+}
+
+/// Where the subscription stands against its usage limits; sent every turn.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RateLimit {
+    /// `allowed`, `allowed_warning` or `rejected`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(rename = "resetsAt")]
+    pub resets_at: Option<u64>,
+    /// The limit is spent and requests are billed as extra usage.
+    #[serde(default, rename = "isUsingOverage")]
+    pub is_using_overage: bool,
 }
 
 /// Token counts of a turn. A turn with tool calls makes several API
@@ -467,7 +484,7 @@ mod tests {
     #[test]
     fn unknown_types_and_fields_are_tolerated() {
         assert!(matches!(
-            parse(r#"{"type":"rate_limit_event","x":1}"#).unwrap(),
+            parse(r#"{"type":"brand_new","x":1}"#).unwrap(),
             Incoming::Unknown
         ));
         let Incoming::System(s) =
