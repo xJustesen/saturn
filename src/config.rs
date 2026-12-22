@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::ai::Provider;
+use crate::ai::auto::Choice;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -51,24 +54,57 @@ pub struct Config {
     pub assistant: Assistant,
 }
 
-/// The built-in assistant, which runs on the user's own `claude` CLI.
+/// The built-in assistant, which runs on the user's own agent CLIs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Assistant {
     /// Off: the panel and the inline prompt do not open.
     pub enabled: bool,
-    /// The Claude Code program to run.
+    /// The subscription to use: `auto`, `claude` or `codex`.
+    pub provider: Choice,
+    /// What `auto` goes through: the first with usage left is used.
+    pub order: Vec<Provider>,
+    /// Claude Code's settings sit in `[assistant]` itself.
+    #[serde(flatten)]
+    pub claude: Vendor,
+    /// `[assistant.codex]`.
+    pub codex: Vendor,
+}
+
+impl Assistant {
+    pub fn vendor(&self, p: Provider) -> &Vendor {
+        match p {
+            Provider::Claude => &self.claude,
+            Provider::Codex => &self.codex,
+        }
+    }
+
+    pub fn vendor_mut(&mut self, p: Provider) -> &mut Vendor {
+        match p {
+            Provider::Claude => &mut self.claude,
+            Provider::Codex => &mut self.codex,
+        }
+    }
+}
+
+/// How one vendor's CLI is run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Vendor {
+    /// The program to run; empty is the vendor's own name.
     pub command: String,
     /// Model of the panel's conversation; empty is the account's default.
     pub model: String,
-    /// Model behind the inline prompt, where speed matters most.
-    pub inline_model: String,
+    /// Model behind the inline prompt, where speed matters most. Unset is
+    /// `haiku` for Claude and the account's default for Codex.
+    pub inline_model: Option<String>,
     /// Reasoning effort of the panel's conversation (`low` … `max`); empty
     /// is the CLI's default.
     pub effort: String,
     /// Also load the MCP servers configured for Claude Code. Slower to start.
+    /// Codex always loads its own.
     pub user_mcp: bool,
-    /// Keep `ANTHROPIC_API_KEY` in the CLI's environment, which makes it
+    /// Keep the vendor's API key in the CLI's environment, which makes it
     /// bill the API instead of using the subscription login.
     pub use_api_key: bool,
 }
@@ -77,12 +113,10 @@ impl Default for Assistant {
     fn default() -> Self {
         Self {
             enabled: true,
-            command: "claude".to_string(),
-            model: String::new(),
-            inline_model: "haiku".to_string(),
-            effort: String::new(),
-            user_mcp: false,
-            use_api_key: false,
+            provider: Choice::Auto,
+            order: Provider::ALL.to_vec(),
+            claude: Vendor::default(),
+            codex: Vendor::default(),
         }
     }
 }
@@ -192,16 +226,17 @@ impl Config {
         Ok(path)
     }
 
-    /// Write one `[assistant]` key to the config file, leaving the rest as it is.
-    pub fn save_assistant(&self, key: &str, value: &str) -> Result<PathBuf> {
+    /// Write one key of `table` (`assistant` or `assistant.codex`) to the
+    /// config file, leaving the rest as it is.
+    pub fn save_assistant(&self, table: &str, key: &str, value: &str) -> Result<PathBuf> {
         let path = Self::path().context("no config directory")?;
-        write_table_key(&path, "assistant", key, value)?;
+        write_table_key(&path, table, key, value)?;
         Ok(path)
     }
 }
 
-/// Set `key = value` inside `[table]` of a TOML file, creating the table when
-/// it is missing and leaving every other line as it was. A file that does
+/// Set `key = value` inside `[table]` (`a.b` is `b` in `a`) of a TOML file,
+/// creating the table when it is missing and leaving every other line as it was. A file that does
 /// not parse is left untouched and reported as an error.
 pub fn write_table_key(path: &Path, table: &str, key: &str, value: impl Into<toml_edit::Value>) -> Result<()> {
     let mut doc = match std::fs::read_to_string(path) {
@@ -211,10 +246,13 @@ pub fn write_table_key(path: &Path, table: &str, key: &str, value: impl Into<tom
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml_edit::DocumentMut::new(),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
-    let item = doc.entry(table).or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-    let Some(tbl) = item.as_table_like_mut() else {
-        anyhow::bail!("`{table}` in {} is not a table", path.display());
-    };
+    let mut tbl: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+    for name in table.split('.') {
+        let item = tbl.entry(name).or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+        tbl = item
+            .as_table_like_mut()
+            .with_context(|| format!("`{table}` in {} is not a table", path.display()))?;
+    }
     let mut value: toml_edit::Value = value.into();
     match tbl.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
         Some(existing) => {
@@ -278,10 +316,12 @@ mod tests {
         write_table_key(&path, "assistant", "model", "opus").unwrap();
         write_table_key(&path, "assistant", "effort", "high").unwrap();
         write_table_key(&path, "assistant", "model", "sonnet").unwrap();
+        write_table_key(&path, "assistant.codex", "model", "gpt").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# mine\ntheme = \"monokai\"\n"), "{text}");
         let cfg: Config = toml::from_str(&text).unwrap();
-        assert_eq!((cfg.assistant.model.as_str(), cfg.assistant.effort.as_str()), ("sonnet", "high"));
+        let a = &cfg.assistant;
+        assert_eq!((a.claude.model.as_str(), a.claude.effort.as_str(), a.codex.model.as_str()), ("sonnet", "high", "gpt"));
         assert_eq!(cfg.theme, "monokai");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -290,10 +330,15 @@ mod tests {
     fn the_assistant_table_is_optional_and_overridable() {
         let cfg: Config = toml::from_str("").unwrap();
         assert!(cfg.assistant.enabled);
-        assert_eq!(cfg.assistant.inline_model, "haiku");
-        let cfg: Config = toml::from_str("[assistant]\nenabled = false\nmodel = \"sonnet\"").unwrap();
-        assert!(!cfg.assistant.enabled);
-        assert_eq!((cfg.assistant.model.as_str(), cfg.assistant.command.as_str()), ("sonnet", "claude"));
+        assert_eq!((cfg.assistant.provider, cfg.assistant.order), (Choice::Auto, vec![Provider::Claude, Provider::Codex]));
+        let cfg: Config = toml::from_str(
+            "[assistant]\nenabled = false\nprovider = \"codex\"\norder = [\"codex\"]\nmodel = \"sonnet\"\n[assistant.codex]\nmodel = \"gpt\"",
+        )
+        .unwrap();
+        let a = cfg.assistant;
+        assert!(!a.enabled);
+        assert_eq!((a.provider, a.order), (Choice::Only(Provider::Codex), vec![Provider::Codex]));
+        assert_eq!((a.claude.model.as_str(), a.codex.model.as_str()), ("sonnet", "gpt"));
     }
 
     fn temp_file(name: &str) -> PathBuf {

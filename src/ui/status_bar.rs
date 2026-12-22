@@ -117,9 +117,9 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App) {
     let mut right: Vec<Span> = Vec::new();
     if let Some(c) = &app.chat {
         if c.ask.is_some() {
-            right.push(Span::styled("claude asks   ", Style::default().fg(ui.warning)));
+            right.push(Span::styled(format!("{} asks   ", app.ai_provider.name()), Style::default().fg(ui.warning)));
         } else if c.busy {
-            right.push(Span::styled(format!("claude {}   ", SPINNER[app.spinner % SPINNER.len()]), Style::default().fg(ui.info)));
+            right.push(Span::styled(format!("{} {}   ", app.ai_provider.name(), SPINNER[app.spinner % SPINNER.len()]), Style::default().fg(ui.info)));
         }
     }
     let proposals = app.nb.cells.iter().filter(|c| c.proposal.is_some()).count();

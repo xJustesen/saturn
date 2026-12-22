@@ -200,7 +200,7 @@ fn hint(kind: Kind, theme: &Theme) -> Line<'static> {
         Kind::Delete => (" delete cell   ", " keep"),
     };
     let mut spans = vec![
-        key("± claude", Style::default().fg(ui.warning)),
+        key("± proposed", Style::default().fg(ui.warning)),
         muted("   "),
         key("Tab", Style::default().fg(ui.focus)),
         muted(yes),
@@ -326,7 +326,7 @@ mod tests {
         assert_eq!(s[1], "  - y = 2");
         assert_eq!(s[2], "  + y = 3");
         assert_eq!(s[3], "  + z = 4");
-        assert_eq!(s[4], "  ± claude   Tab accept   X reject   ⏎ edit first");
+        assert_eq!(s[4], "  ± proposed   Tab accept   X reject   ⏎ edit first");
     }
 
     #[test]

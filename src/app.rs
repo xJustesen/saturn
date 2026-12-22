@@ -1,8 +1,9 @@
 //! Application state, the event loop and command dispatch.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use crossterm::style::Print;
@@ -26,7 +27,10 @@ use crate::files::projects::Project;
 use crate::files::{FileEntry, PickerPrefs};
 use crate::files::preview::{PreviewWorker, UiColors};
 use crate::inspect::{self, Inspector, Location};
-use crate::ai::{AiCommand, AiConfig, AiEvent, AiHandle, Image, Permission, ToolContent, TurnOutcome, context, tools};
+use crate::ai::auto::{Availability, Choice};
+use crate::ai::{
+    AiCommand, AiConfig, AiEvent, AiHandle, Image, ModelInfo, Permission, Provider, ToolContent, TurnOutcome, context, tools,
+};
 use crate::kernel::{KernelCommand, KernelEvent, KernelHandle, KernelStatus, ReplyStatus, startup};
 use crate::keymap::{self, Key, KeyAction};
 use crate::notebook::undo::CellOp;
@@ -55,10 +59,10 @@ use crate::ui::source_view::{SourceAction, SourceView};
 pub enum AppEvent {
     Terminal(Event),
     Kernel(KernelEvent),
-    /// From the assistant's `claude` process.
-    Ai(AiEvent),
-    /// From the lean `claude` process behind the inline prompt.
-    AiQuick(AiEvent),
+    /// From the assistant's process, which runs on this subscription.
+    Ai(Provider, AiEvent),
+    /// From the lean process behind the inline prompt.
+    AiQuick(Provider, AiEvent),
     ImageReady { hash: u64, result: Result<SlicedProtocol, String> },
     PlotlyDone { hash: u64, result: Result<Vec<u8>, String> },
     PlotlyFatal(String),
@@ -155,8 +159,18 @@ pub struct App {
     /// Where each `gd` started, for `Ctrl+T`.
     jumps: Vec<(CellId, crate::vim::Pos)>,
     pub kernel: Option<KernelHandle>,
-    /// The assistant's `claude` process, once something has started it.
+    /// The assistant's process, once something has started it.
     pub ai: Option<AiHandle>,
+    /// The subscription the panel's conversation is on.
+    pub ai_provider: Provider,
+    /// Which subscriptions are spent or cannot be used.
+    ai_usage: Availability,
+    /// The models each CLI has named, for the model picker.
+    ai_models: HashMap<Provider, Vec<ModelInfo>>,
+    /// The last prompt, to send again when its subscription runs out.
+    ai_last: Option<(String, Vec<Image>)>,
+    /// The next prompt goes to a process that has not seen the conversation.
+    ai_handoff: bool,
     /// The panel conversation's session id.
     ai_session: Option<String>,
     /// A turn has finished in that session, so there is something on disk
@@ -167,8 +181,11 @@ pub struct App {
     /// Restart the panel's process when the running turn ends (a setting
     /// that only applies at start changed).
     ai_restart: bool,
-    /// The lean `claude` process behind the inline prompt.
+    /// The lean process behind the inline prompt.
     quick: Option<AiHandle>,
+    quick_provider: Provider,
+    /// Like `ai_last`, for the inline prompt.
+    quick_last: Option<(String, Vec<Image>)>,
     /// What that process has said in the turn that is running.
     quick_text: String,
     /// "claude · haiku", for the inline prompt.
@@ -240,6 +257,8 @@ impl App {
                 Theme::default()
             }
         };
+        let a = &cfg.assistant;
+        let provider = Availability::default().pick(a.provider, &a.order, SystemTime::now()).unwrap_or(Provider::Claude);
         let mut app = App {
             screen: Screen::Notebook,
             nb: Notebook::empty(),
@@ -255,13 +274,20 @@ impl App {
             jumps: Vec::new(),
             kernel: None,
             ai: None,
+            ai_provider: provider,
+            ai_usage: Availability::default(),
+            ai_models: HashMap::new(),
+            ai_last: None,
+            ai_handoff: false,
             ai_session: None,
             ai_has_turn: false,
             ai_resume: None,
             ai_restart: false,
             quick: None,
             quick_text: String::new(),
-            quick_label: format!("claude · {}", cfg.assistant.inline_model),
+            quick_provider: provider,
+            quick_last: None,
+            quick_label: provider.name().to_string(),
             ask_cell: None,
             kernelspecs: None,
             line_numbers: cfg.line_numbers,
@@ -435,6 +461,10 @@ impl App {
                 }
                 self.ai_session = Some(session_id);
             }
+            AiEvent::Models(models) => {
+                self.ai_models.insert(self.ai_provider, models);
+            }
+            AiEvent::LimitReached { resets_at } => self.ai_usage.limit(self.ai_provider, resets_at, SystemTime::now()),
             AiEvent::TextDelta(text) => chat.push_delta(&text),
             // What a subagent does stays inside its own tool row.
             AiEvent::ToolStart { parent: Some(_), .. } => {}
@@ -457,7 +487,7 @@ impl App {
                 }
                 chat.ask = Some(Ask { id: r.id, title, detail, remember: r.suggestions });
                 if !self.chat_has_keys() {
-                    self.flash("claude asks for permission (Ctrl+L)");
+                    self.flash(format!("{} asks for permission (Ctrl+L)", self.ai_provider.name()));
                 }
             }
             AiEvent::ToolCall { id, name, arguments, .. } => match self.run_tool(Lane::Chat, &id, &name, &arguments) {
@@ -471,6 +501,12 @@ impl App {
                     chat.ask = None;
                 }
                 self.cancel_wait(&id);
+            }
+            AiEvent::TurnDone { outcome: TurnOutcome::Limited(e), .. } => {
+                self.spent(self.ai_provider);
+                if !self.fail_over() {
+                    self.end_turn(e);
+                }
             }
             AiEvent::TurnDone { outcome, usage, .. } => {
                 chat.busy = false;
@@ -486,21 +522,18 @@ impl App {
                 match outcome {
                     TurnOutcome::Completed => {}
                     TurnOutcome::Interrupted => chat.notice("interrupted", false),
-                    TurnOutcome::Error(e) => chat.notice(e, true),
+                    TurnOutcome::Error(e) | TurnOutcome::Limited(e) => chat.notice(e, true),
                 }
             }
-            AiEvent::NotFound { command } => {
-                chat.notice(format!("`{command}` was not found. Install Claude Code, then run `claude` once to log in."), true);
-                chat.busy = false;
+            AiEvent::NotFound { .. } | AiEvent::NotLoggedIn => {
                 self.ai = None;
-            }
-            AiEvent::NotLoggedIn => {
-                chat.notice("Claude Code is not logged in. Run `claude` in a terminal and use /login.", true);
-                chat.busy = false;
-                self.ai = None;
+                let text = self.unusable(self.ai_provider, &ev);
+                if !self.fail_over() {
+                    self.end_turn(text);
+                }
             }
             AiEvent::Died { reason } => {
-                chat.notice(format!("claude stopped: {reason}"), true);
+                chat.notice(format!("{} stopped: {reason}", self.ai_provider.name()), true);
                 chat.busy = false;
                 chat.ask = None;
                 self.ai = None;
@@ -564,11 +597,14 @@ impl App {
                 self.check_runs();
                 self.dirty_ui = true;
             }
-            AppEvent::Ai(ev) => {
+            // The last words of a process that was switched away from.
+            AppEvent::Ai(p, _) if p != self.ai_provider => {}
+            AppEvent::AiQuick(p, _) if p != self.quick_provider => {}
+            AppEvent::Ai(_, ev) => {
                 self.on_ai(ev);
                 self.dirty_ui = true;
             }
-            AppEvent::AiQuick(ev) => {
+            AppEvent::AiQuick(_, ev) => {
                 self.on_ai_quick(ev);
                 self.dirty_ui = true;
             }
@@ -850,22 +886,185 @@ impl App {
     }
 
     /// How either assistant process is started, from the `[assistant]` config.
-    fn ai_config(&self) -> AiConfig {
-        let a = &self.cfg.assistant;
-        let mut cfg = AiConfig::new(self.ai_dir());
-        cfg.command = a.command.clone();
-        cfg.user_mcp = a.user_mcp;
-        cfg.use_api_key = a.use_api_key;
+    fn ai_config(&self, provider: Provider) -> AiConfig {
+        let v = self.cfg.assistant.vendor(provider);
+        let mut cfg = AiConfig::new(provider, self.ai_dir());
+        if !v.command.is_empty() {
+            cfg.command = v.command.clone();
+        }
+        cfg.user_mcp = v.user_mcp;
+        cfg.use_api_key = v.use_api_key;
         cfg
     }
 
-    /// Start the assistant's `claude` process unless one is running. It
+    /// The subscription to use now, for either assistant process.
+    fn pick_provider(&self) -> Option<Provider> {
+        let a = &self.cfg.assistant;
+        self.ai_usage.pick(a.provider, &a.order, SystemTime::now())
+    }
+
+    /// Like `pick_provider`, for something the user just asked for: one that
+    /// was not installed or logged in may be by now.
+    fn pick_provider_again(&mut self) -> Option<Provider> {
+        self.pick_provider().or_else(|| {
+            self.ai_usage.retry_unusable();
+            self.pick_provider()
+        })
+    }
+
+    /// A turn ended on `p`'s usage limit.
+    fn spent(&mut self, p: Provider) {
+        let now = SystemTime::now();
+        if self.ai_usage.problem(p, now).is_none() {
+            self.ai_usage.limit(p, None, now);
+        }
+    }
+
+    /// `p` cannot run at all; returns what to tell the user.
+    fn unusable(&mut self, p: Provider, ev: &AiEvent) -> String {
+        match ev {
+            AiEvent::NotFound { command } => {
+                self.ai_usage.unusable(p, "not installed");
+                format!("`{command}` was not found: install it, then {}", p.login_hint())
+            }
+            _ => {
+                self.ai_usage.unusable(p, "not logged in");
+                format!("{} is not logged in: {}", p.name(), p.login_hint())
+            }
+        }
+    }
+
+    /// Why "auto" has nothing to run on.
+    fn nothing_left(&self) -> String {
+        let now = SystemTime::now();
+        let order = &self.cfg.assistant.order;
+        let why: Vec<String> =
+            order.iter().filter_map(|p| Some(format!("{}: {}", p.name(), self.ai_usage.problem(*p, now)?))).collect();
+        format!("no subscription to use ({})", why.join("; "))
+    }
+
+    /// The panel's turn failed for good.
+    fn end_turn(&mut self, error: String) {
+        let auto = self.cfg.assistant.provider == Choice::Auto;
+        let text = if auto { self.nothing_left() } else { error };
+        let Some(chat) = &mut self.chat else { return };
+        chat.busy = false;
+        chat.ask = None;
+        chat.notice(text, true);
+    }
+
+    /// Between turns: move the panel to the subscription it should be on.
+    /// False, with a notice, when there is none.
+    fn settle_provider(&mut self) -> bool {
+        match self.pick_provider_again() {
+            None => {
+                self.end_turn(String::new());
+                false
+            }
+            Some(p) => {
+                if p != self.ai_provider {
+                    self.switch_provider(p);
+                }
+                true
+            }
+        }
+    }
+
+    /// The panel's subscription cannot go on: continue on the next one, with
+    /// the prompt it did not answer. False when there is no other.
+    fn fail_over(&mut self) -> bool {
+        let Some(p) = self.pick_provider().filter(|p| *p != self.ai_provider) else { return false };
+        self.switch_provider(p);
+        if self.chat.as_ref().is_some_and(|c| c.busy) {
+            self.deliver();
+        } else {
+            self.ensure_ai();
+        }
+        true
+    }
+
+    /// Put the panel's conversation on `p`. Its process starts with the next
+    /// prompt, which brings the conversation along.
+    fn switch_provider(&mut self, p: Provider) {
+        let old = std::mem::replace(&mut self.ai_provider, p);
+        if let Some(ai) = self.ai.take() {
+            ai.send(AiCommand::Shutdown);
+        }
+        self.ai_session = None;
+        self.ai_has_turn = false;
+        self.ai_resume = None;
+        self.ai_restart = false;
+        self.ai_handoff = true;
+        let problem = self.ai_usage.problem(old, SystemTime::now());
+        let Some(chat) = &mut self.chat else { return };
+        chat.ask = None;
+        chat.model.clear();
+        chat.usage.clear();
+        match problem {
+            Some(why) => chat.notice(format!("{}: {why}; continuing with {}", old.name(), p.name()), false),
+            None if chat.items().is_empty() => {}
+            None => chat.notice(format!("continuing with {}", p.name()), false),
+        }
+        self.refresh_chat_chips();
+    }
+
+    /// Choose the subscription, or "auto". A running turn finishes first.
+    fn set_provider(&mut self, choice: Choice) {
+        self.cfg.assistant.provider = choice;
+        self.ai_usage.retry_unusable();
+        if let Choice::Only(p) = choice {
+            self.ai_usage.clear(p);
+        }
+        let mut said = format!("assistant subscription: {}", choice.name());
+        if self.chat.as_ref().is_some_and(|c| c.busy) {
+            said.push_str(" (from the next turn)");
+        } else if self.settle_provider() && self.chat_open {
+            self.ensure_ai();
+        }
+        self.save_assistant_choice("assistant", "provider", choice.name(), said);
+    }
+
+    fn open_provider_picker(&mut self) {
+        let now = SystemTime::now();
+        let order: Vec<&str> = self.cfg.assistant.order.iter().map(|p| p.name()).collect();
+        let auto = ("auto".to_string(), format!("first with usage left: {}", order.join(", ")), ItemData::Subscription(Choice::Auto));
+        let each = Provider::ALL.map(|p| {
+            let note = self.ai_usage.problem(p, now).unwrap_or_default();
+            (p.name().to_string(), note, ItemData::Subscription(Choice::Only(p)))
+        });
+        let choices = std::iter::once(auto).chain(each).collect();
+        self.open_assistant_picker("Assistant subscription", choices, self.cfg.assistant.provider.name());
+    }
+
+    fn open_model_picker(&mut self) {
+        let p = self.ai_provider;
+        let mut choices = vec![("default".to_string(), "your account's default model".to_string())];
+        match self.ai_models.get(&p) {
+            Some(models) => choices.extend(models.iter().map(|m| (m.id.clone(), m.description.clone()))),
+            None if p == Provider::Claude => {
+                choices.extend(Self::CLAUDE_MODELS.map(|(name, note)| (name.to_string(), note.to_string())))
+            }
+            None => {
+                if self.cfg.assistant.enabled {
+                    self.ensure_ai();
+                }
+                self.flash(format!("asking {} for its models: try again in a moment", p.name()));
+                return;
+            }
+        }
+        let choices = choices.into_iter().map(|(name, note)| (name.clone(), note, ItemData::Model(name))).collect();
+        let current = self.cfg.assistant.vendor(p).model.clone();
+        self.open_assistant_picker(&format!("Assistant model ({})", p.name()), choices, &current);
+    }
+
+    /// Start the assistant's process unless one is running. It
     /// spends nothing until the first prompt, so the panel starts it early.
     fn ensure_ai(&mut self) -> &AiHandle {
         if !self.ai.as_ref().is_some_and(AiHandle::is_alive) {
-            let mut cfg = self.ai_config();
-            cfg.model = Some(self.cfg.assistant.model.clone()).filter(|m| !m.is_empty());
-            cfg.effort = Some(self.cfg.assistant.effort.clone()).filter(|e| !e.is_empty());
+            let mut cfg = self.ai_config(self.ai_provider);
+            let v = self.cfg.assistant.vendor(self.ai_provider);
+            cfg.model = Some(v.model.clone()).filter(|m| !m.is_empty());
+            cfg.effort = Some(v.effort.clone()).filter(|e| !e.is_empty());
             cfg.resume = self.ai_resume.take();
             cfg.system_prompt = Some(context::SYSTEM_PROMPT.to_string());
             cfg.disallowed_tools = vec!["NotebookEdit".to_string()];
@@ -913,6 +1112,13 @@ impl App {
     /// Send `prompt` to the panel's conversation, with the focused cell as
     /// what it is about.
     fn send_chat(&mut self, prompt: String) {
+        let busy = self.chat.get_or_insert_with(ChatState::new).busy;
+        if !busy && !self.settle_provider() {
+            if let Some(chat) = &mut self.chat {
+                chat.paste(prompt);
+            }
+            return;
+        }
         let chat = self.chat.get_or_insert_with(ChatState::new);
         chat.push_user(prompt.clone());
         chat.busy = true;
@@ -922,6 +1128,18 @@ impl App {
         };
         let (ctx, images) = context::focus_context(&self.nb, self.focused, &png);
         let text = if ctx.is_empty() { prompt } else { format!("{ctx}\n\n{prompt}") };
+        self.ai_last = Some((text, images));
+        self.deliver();
+    }
+
+    /// Send the last prompt to the panel's process.
+    fn deliver(&mut self) {
+        let Some((mut text, images)) = self.ai_last.clone() else { return };
+        if std::mem::take(&mut self.ai_handoff)
+            && let Some(chat) = &self.chat
+        {
+            text.insert_str(0, &context::handoff(chat.items()));
+        }
         self.ensure_ai().send(AiCommand::Send { text, images });
     }
 
@@ -959,11 +1177,14 @@ impl App {
         self.ai_has_turn = false;
         self.ai_resume = None;
         self.ai_restart = false;
+        self.ai_handoff = false;
         self.chat = Some(ChatState::new());
         self.chat_open = true;
         self.focus = Focus::Chat;
         self.refresh_chat_chips();
-        self.ensure_ai();
+        if self.settle_provider() {
+            self.ensure_ai();
+        }
     }
 
     /// Start the panel's process again so a start-up setting applies; the
@@ -976,8 +1197,8 @@ impl App {
         self.ensure_ai();
     }
 
-    const AI_MODELS: [(&'static str, &'static str); 5] = [
-        ("default", "your account's default model"),
+    /// Claude Code does not list its models.
+    const CLAUDE_MODELS: [(&'static str, &'static str); 4] = [
         ("fable", "most capable"),
         ("opus", "strong at long, hard tasks"),
         ("sonnet", "balanced"),
@@ -993,22 +1214,22 @@ impl App {
     ];
 
     /// A picker over `choices`, with the one in use marked and selected.
-    fn open_assistant_picker(&mut self, title: &str, choices: &[(&str, &str)], current: &str, data: fn(String) -> ItemData) {
+    fn open_assistant_picker(&mut self, title: &str, choices: Vec<(String, String, ItemData)>, current: &str) {
         if !self.cfg.assistant.enabled {
             self.flash(ASSISTANT_OFF);
             return;
         }
         let current = if current.is_empty() { "default" } else { current };
         let items: Vec<PaletteItem> = choices
-            .iter()
-            .map(|(name, note)| PaletteItem {
-                label: name.to_string(),
-                detail: match (*name == current, note.is_empty()) {
+            .into_iter()
+            .map(|(name, note, data)| PaletteItem {
+                detail: match (name == current, note.is_empty()) {
                     (true, true) => "current".to_string(),
                     (true, false) => format!("{note} · current"),
-                    (false, _) => note.to_string(),
+                    (false, _) => note,
                 },
-                data: data(name.to_string()),
+                label: name,
+                data,
             })
             .collect();
         let mut p = PaletteState::new(PaletteKind::Assistant, title, items);
@@ -1019,10 +1240,18 @@ impl App {
     }
 
     /// Keep an `[assistant]` choice in the config file and say what happened.
-    fn save_assistant_choice(&mut self, key: &str, value: &str, said: String) {
-        match self.cfg.save_assistant(key, value) {
+    fn save_assistant_choice(&mut self, table: &str, key: &str, value: &str, said: String) {
+        match self.cfg.save_assistant(table, key, value) {
             Ok(_) => self.flash(said),
             Err(e) => self.flash_err(format!("{said}, but not saved: {e:#}")),
+        }
+    }
+
+    /// The config table of the panel's vendor.
+    fn vendor_table(&self) -> &'static str {
+        match self.ai_provider {
+            Provider::Claude => "assistant",
+            Provider::Codex => "assistant.codex",
         }
     }
 
@@ -1033,24 +1262,26 @@ impl App {
 
     /// Switch the panel's model. A running process switches in place.
     fn set_ai_model(&mut self, model: String) {
-        self.cfg.assistant.model = if model == "default" { String::new() } else { model.clone() };
+        let value = if model == "default" { String::new() } else { model.clone() };
+        self.cfg.assistant.vendor_mut(self.ai_provider).model = value.clone();
         if let Some(chat) = &mut self.chat {
-            chat.model = Self::model_label(&self.cfg.assistant.model);
+            chat.model = Self::model_label(&value);
         }
         if let Some(ai) = self.ai.as_ref().filter(|a| a.is_alive()) {
             ai.send(AiCommand::SetModel(model.clone()));
         }
-        let value = self.cfg.assistant.model.clone();
-        self.save_assistant_choice("model", &value, format!("assistant model: {model}"));
+        let said = format!("{} model: {model}", self.ai_provider.name());
+        self.save_assistant_choice(self.vendor_table(), "model", &value, said);
     }
 
     /// Switch the panel's reasoning effort. The CLI only takes it at start,
     /// so a running process is restarted and resumes the conversation, after
     /// the turn that is running.
     fn set_ai_effort(&mut self, effort: String) {
-        self.cfg.assistant.effort = if effort == "default" { String::new() } else { effort.clone() };
+        let value = if effort == "default" { String::new() } else { effort.clone() };
+        self.cfg.assistant.vendor_mut(self.ai_provider).effort = value.clone();
         let busy = self.chat.as_ref().is_some_and(|c| c.busy);
-        let mut said = format!("assistant effort: {effort}");
+        let mut said = format!("{} effort: {effort}", self.ai_provider.name());
         if self.ai.as_ref().is_some_and(AiHandle::is_alive) {
             if busy {
                 self.ai_restart = true;
@@ -1060,19 +1291,20 @@ impl App {
             }
         }
         self.refresh_chat_chips();
-        let value = self.cfg.assistant.effort.clone();
-        self.save_assistant_choice("effort", &value, said);
+        self.save_assistant_choice(self.vendor_table(), "effort", &value, said);
     }
 
     /// What the next prompt is about: the focused cell. Also keeps the
     /// header's effort label current.
     fn refresh_chat_chips(&mut self) {
         let Some(chat) = &mut self.chat else { return };
-        chat.effort = self.cfg.assistant.effort.clone();
+        let vendor = self.cfg.assistant.vendor(self.ai_provider);
+        chat.provider = self.ai_provider.name().to_string();
+        chat.effort = vendor.effort.clone();
         // The CLI names the model it really uses with the first turn; until
         // then the header shows the one that was asked for.
         if chat.model.is_empty() {
-            chat.model = Self::model_label(&self.cfg.assistant.model);
+            chat.model = Self::model_label(&vendor.model);
         }
         chat.chips.clear();
         let Some(cell) = self.nb.cells.get(self.focused) else { return };
@@ -1245,20 +1477,29 @@ impl App {
 
     // ----- inline prompt ----------------------------------------------------------
 
-    /// Start the lean `claude` process behind the inline prompt unless one
+    /// Start the lean process behind the inline prompt unless one
     /// is running: no built-in tools, a short system prompt, a fast model.
     fn ensure_quick(&mut self) -> &AiHandle {
         if !self.quick.as_ref().is_some_and(AiHandle::is_alive) {
-            let mut cfg = self.ai_config();
+            let provider = self.quick_provider;
+            let mut cfg = self.ai_config(provider);
             cfg.minimal = true;
-            cfg.model = Some(self.cfg.assistant.inline_model.clone()).filter(|m| !m.is_empty());
+            let (model, effort) = match provider {
+                Provider::Claude => (Some("haiku"), None),
+                // Its fast models change names; little thinking is what stays quick.
+                Provider::Codex => (None, Some("low")),
+            };
+            let configured = self.cfg.assistant.vendor(provider).inline_model.as_deref();
+            cfg.model = configured.or(model).filter(|m| !m.is_empty()).map(String::from);
+            cfg.effort = effort.map(String::from);
+            self.quick_label = format!("{} · {}", provider.name(), cfg.model.as_deref().unwrap_or("default"));
             cfg.system_prompt = Some(context::INLINE_PROMPT.to_string());
             let offered = [tools::EDIT, tools::READ, tools::OUTLINE];
             cfg.tools = tools::specs().into_iter().filter(|t| offered.contains(&t.name.as_str())).collect();
             cfg.allowed_tools = tools::allowed();
             let tx = self.tx.clone();
             self.quick = Some(AiHandle::spawn_with(cfg, move |ev| {
-                let _ = tx.send(AppEvent::AiQuick(ev));
+                let _ = tx.send(AppEvent::AiQuick(provider, ev));
             }));
         }
         self.quick.as_ref().expect("just started")
@@ -1289,7 +1530,54 @@ impl App {
         self.focus = Focus::Notebook;
         self.layout.invalidate_cell(idx);
         self.scroll_to_focused();
-        self.ensure_quick();
+        if self.settle_quick() {
+            self.ensure_quick();
+        }
+    }
+
+    /// `settle_provider` for the inline prompt.
+    fn settle_quick(&mut self) -> bool {
+        match self.pick_provider_again() {
+            None => {
+                self.inline_note(self.nothing_left(), true);
+                false
+            }
+            Some(p) => {
+                self.set_quick_provider(p);
+                true
+            }
+        }
+    }
+
+    fn set_quick_provider(&mut self, p: Provider) {
+        if p == self.quick_provider {
+            return;
+        }
+        self.quick_provider = p;
+        if let Some(q) = self.quick.take() {
+            q.send(AiCommand::Shutdown);
+        }
+    }
+
+    /// `fail_over` for the inline prompt.
+    fn quick_fail_over(&mut self) -> bool {
+        let Some(p) = self.pick_provider().filter(|p| *p != self.quick_provider) else { return false };
+        self.set_quick_provider(p);
+        self.quick_text.clear();
+        let busy = self.inline_prompt_mut().is_some_and(|p| p.busy);
+        let last = self.quick_last.clone().filter(|_| busy);
+        let quick = self.ensure_quick();
+        if let Some((text, images)) = last {
+            quick.send(AiCommand::Send { text, images });
+        }
+        true
+    }
+
+    /// The inline prompt's request failed for good.
+    fn quick_failed(&mut self, error: String) {
+        let auto = self.cfg.assistant.provider == Choice::Auto;
+        let text = if auto { self.nothing_left() } else { error };
+        self.inline_note(text, true);
     }
 
     fn close_inline_prompt(&mut self) {
@@ -1359,7 +1647,10 @@ impl App {
                 }
                 msg.push_str(&format!("\n\nInstruction: {text}"));
                 self.quick_text.clear();
-                self.ensure_quick().send(AiCommand::Send { text: msg, images });
+                self.quick_last = Some((msg.clone(), images.clone()));
+                if self.settle_quick() {
+                    self.ensure_quick().send(AiCommand::Send { text: msg, images });
+                }
             }
         }
     }
@@ -1378,7 +1669,13 @@ impl App {
             tracing::debug!("ai quick: {ev:?}");
         }
         match ev {
-            AiEvent::Ready { model: Some(m), .. } => self.quick_label = format!("claude · {}", short_model(&m)),
+            AiEvent::Ready { model: Some(m), .. } => {
+                self.quick_label = format!("{} · {}", self.quick_provider.name(), short_model(&m))
+            }
+            AiEvent::Models(models) => {
+                self.ai_models.insert(self.quick_provider, models);
+            }
+            AiEvent::LimitReached { resets_at } => self.ai_usage.limit(self.quick_provider, resets_at, SystemTime::now()),
             AiEvent::TextDelta(text) => self.quick_text.push_str(&text),
             AiEvent::ToolCall { id, name, arguments, .. } => match self.run_tool(Lane::Quick, &id, &name, &arguments) {
                 Ok(Some((text, images))) => self.tool_reply(Lane::Quick, id, text, images, false),
@@ -1393,29 +1690,34 @@ impl App {
                 }
             }
             AiEvent::RequestCancelled { id } => self.cancel_wait(&id),
+            AiEvent::TurnDone { outcome: TurnOutcome::Limited(e), .. } => {
+                self.spent(self.quick_provider);
+                if !self.quick_fail_over() {
+                    self.quick_failed(e);
+                }
+            }
             AiEvent::TurnDone { outcome, .. } => {
                 let said = std::mem::take(&mut self.quick_text);
                 if self.inline_prompt_mut().is_some_and(|p| p.busy) {
                     match outcome {
-                        TurnOutcome::Error(e) => self.inline_note(e, true),
+                        TurnOutcome::Error(e) | TurnOutcome::Limited(e) => self.inline_note(e, true),
                         TurnOutcome::Interrupted => self.inline_note("interrupted".to_string(), false),
                         TurnOutcome::Completed if said.trim().is_empty() => {
-                            self.inline_note("claude made no change".to_string(), false)
+                            self.inline_note(format!("{} made no change", self.quick_provider.name()), false)
                         }
                         TurnOutcome::Completed => self.inline_note(said.trim().to_string(), false),
                     }
                 }
             }
-            AiEvent::NotFound { command } => {
-                self.inline_note(format!("`{command}` was not found: install Claude Code and log in"), true);
+            AiEvent::NotFound { .. } | AiEvent::NotLoggedIn => {
                 self.quick = None;
-            }
-            AiEvent::NotLoggedIn => {
-                self.inline_note("Claude Code is not logged in: run `claude` and use /login".to_string(), true);
-                self.quick = None;
+                let text = self.unusable(self.quick_provider, &ev);
+                if !self.quick_fail_over() {
+                    self.quick_failed(text);
+                }
             }
             AiEvent::Died { reason } => {
-                self.inline_note(format!("claude stopped: {reason}"), true);
+                self.inline_note(format!("{} stopped: {reason}", self.quick_provider.name()), true);
                 self.quick = None;
             }
             _ => {}
@@ -2121,18 +2423,21 @@ impl App {
                     self.chat_open = true;
                     self.focus = Focus::Chat;
                     self.refresh_chat_chips();
-                    self.ensure_ai();
+                    if self.ai.as_ref().is_some_and(AiHandle::is_alive) || self.settle_provider() {
+                        self.ensure_ai();
+                    }
                 }
             }
             Command::CloseChat => self.close_chat(),
             Command::AskInline => self.open_inline_prompt(),
-            Command::SelectAiModel => {
-                let current = self.cfg.assistant.model.clone();
-                self.open_assistant_picker("Assistant model", &Self::AI_MODELS, &current, ItemData::Model);
-            }
+            Command::SelectAiProvider => self.open_provider_picker(),
+            Command::SelectAiModel => self.open_model_picker(),
             Command::SelectAiEffort => {
-                let current = self.cfg.assistant.effort.clone();
-                self.open_assistant_picker("Assistant effort", &Self::AI_EFFORTS, &current, ItemData::Effort);
+                let choices =
+                    Self::AI_EFFORTS.map(|(name, note)| (name.to_string(), note.to_string(), ItemData::Effort(name.to_string())));
+                let current = self.cfg.assistant.vendor(self.ai_provider).effort.clone();
+                let title = format!("Assistant effort ({})", self.ai_provider.name());
+                self.open_assistant_picker(&title, choices.to_vec(), &current);
             }
             Command::ExplainOutput => {
                 self.ask_chat("Explain what this cell's output shows. Lead with the main takeaway, then anything surprising or worth checking.")
@@ -2938,6 +3243,7 @@ impl App {
         match data {
             ItemData::Command(cmd) => self.dispatch(cmd),
             ItemData::Theme(name) => self.set_theme(&name),
+            ItemData::Subscription(choice) => self.set_provider(choice),
             ItemData::Model(model) => self.set_ai_model(model),
             ItemData::Effort(effort) => self.set_ai_effort(effort),
             ItemData::Project(path) => self.open_file_picker(path, None),
@@ -3352,5 +3658,44 @@ mod tests {
         assert_eq!(reopen_after(&kind, false), Some((PathBuf::from("/r"), PathBuf::from("/r/a.ipynb"))));
         assert_eq!(reopen_after(&kind, true), None);
         assert_eq!(reopen_after(&ConfirmKind::NewDiscard(PathBuf::from("/r")), false), None);
+    }
+
+    /// An app whose assistant CLIs do not exist.
+    async fn app() -> App {
+        let mut cfg = Config::default();
+        cfg.assistant.claude.command = "/nonexistent/claude".into();
+        cfg.assistant.codex.command = "/nonexistent/codex".into();
+        App::new(Opts::default(), cfg, Picker::halfblocks(), PathBuf::new()).await.unwrap()
+    }
+
+    fn limited() -> AiEvent {
+        AiEvent::TurnDone { outcome: TurnOutcome::Limited("spent".into()), usage: Default::default(), cost: 0.0 }
+    }
+
+    #[tokio::test]
+    async fn auto_moves_a_limited_turn_to_the_next_subscription_until_none_is_left() {
+        let mut app = app().await;
+        app.send_chat("why?".into());
+        assert_eq!(app.ai_provider, Provider::Claude);
+        app.on_ai(limited());
+        assert_eq!(app.ai_provider, Provider::Codex);
+        assert!(app.ai.is_some() && app.chat.as_ref().unwrap().busy);
+        app.on_ai(limited());
+        assert!(!app.chat.as_ref().unwrap().busy);
+        // Nothing is left: the next prompt is kept in the input, not sent.
+        app.send_chat("again".into());
+        let chat = app.chat.as_ref().unwrap();
+        assert!(!chat.busy);
+        assert_eq!(chat.input.text(), "again");
+    }
+
+    #[tokio::test]
+    async fn a_chosen_subscription_is_not_left_on_its_limit() {
+        let mut app = app().await;
+        app.cfg.assistant.provider = Choice::Only(Provider::Claude);
+        app.send_chat("why?".into());
+        app.on_ai(limited());
+        assert_eq!(app.ai_provider, Provider::Claude);
+        assert!(!app.chat.as_ref().unwrap().busy);
     }
 }

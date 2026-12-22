@@ -11,6 +11,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget, Wrap};
 
+use crate::ai::auto::Choice;
 use crate::commands::Command;
 use crate::inspect::Location;
 use crate::theme::Theme;
@@ -95,6 +96,8 @@ pub enum ItemData {
     Theme(String),
     /// A repository from the dashboard's Projects list.
     Project(PathBuf),
+    /// The subscription the assistant runs on.
+    Subscription(Choice),
     /// A model for the assistant panel ("default" is the account's).
     Model(String),
     /// A reasoning effort for the assistant panel ("default" is the CLI's).
@@ -116,7 +119,7 @@ pub enum PaletteKind {
     Kernels,
     Themes,
     Projects,
-    /// The assistant's model and effort pickers.
+    /// The assistant's subscription, model and effort pickers.
     Assistant,
     /// `gr`: the references to a name.
     References,
@@ -341,13 +344,13 @@ NOTEBOOK (command mode)            CELL EDITING
   K              select kernel        Ctrl+S   save
   Ctrl+P         command palette      Ctrl+O   find file
   ?              this help            q        quit
-ASSISTANT (your Claude Code login)
+ASSISTANT (your Claude or Codex login)
   Ctrl+L         chat panel: open, close; Esc keeps it open, back to the notebook
   Ctrl+G         ask for a change to this cell, inline
   Tab / X / Enter  on a proposed change: accept / reject / accept and edit
   in the panel   Enter send · Alt+Enter new line · Ctrl+C stop
   Esc            read the reply: j k · Ctrl+D/U · gg G scroll, i types, q closes
-  Ctrl+P         Assistant: select model / select effort / new chat
+  Ctrl+P         Assistant: select subscription / model / effort · new chat
 ";
 
 fn render_help(buf: &mut Buffer, area: Rect, theme: &Theme) {

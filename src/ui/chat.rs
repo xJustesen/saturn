@@ -136,6 +136,8 @@ pub struct ChatState {
     pub ask: Option<Ask>,
     /// A turn is running.
     pub busy: bool,
+    /// Whose assistant it is, as the header shows it ("claude").
+    pub provider: String,
     pub model: String,
     /// Reasoning effort, when one is set ("high").
     pub effort: String,
@@ -167,6 +169,7 @@ impl ChatState {
             pending_g: false,
             ask: None,
             busy: false,
+            provider: "claude".to_string(),
             model: String::new(),
             effort: String::new(),
             usage: String::new(),
@@ -468,7 +471,7 @@ pub fn render(
     buf.set_string(
         area.x + 2,
         area.y,
-        "claude",
+        &st.provider,
         title.add_modifier(Modifier::BOLD),
     );
     let info = [st.model.as_str(), st.effort.as_str(), st.usage.as_str()]
@@ -476,7 +479,7 @@ pub fn render(
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" · ");
-    let info = cut(&info, area.width.saturating_sub(12) as usize);
+    let info = cut(&info, area.width.saturating_sub(6 + st.provider.len() as u16) as usize);
     let iw = Line::from(info.as_str()).width() as u16;
     buf.set_string(
         area.x + area.width - PAD_RIGHT - iw,
@@ -594,7 +597,7 @@ pub fn render(
             let hint = match st.chips.first() {
                 _ if reading => "i to type".to_string(),
                 Some(c) => format!("ask about {}", c.split(" · ").next().unwrap_or(c)),
-                None => "ask claude".to_string(),
+                None => format!("ask {}", st.provider),
             };
             buf.set_string(x, input_y, cut(&hint, w as usize), theme.placeholder());
         }

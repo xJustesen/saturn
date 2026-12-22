@@ -1,8 +1,9 @@
-//! The task that owns the `claude` child process.
+//! The task that owns an agent CLI's child process, and Claude Code's side of it.
 //!
-//! `Session` is the protocol state machine and does no I/O: stdout lines and
-//! host commands go in, `AiEvent`s and stdin lines come out. `run` wires it to
-//! the process, in the shape of `run_sidecar` in `render/plotly.rs`.
+//! `Session` is the `claude` protocol's state machine and does no I/O: stdout
+//! lines and host commands go in, `AiEvent`s and stdin lines come out. `drive`
+//! wires such a [`Protocol`] to its process, in the shape of `run_sidecar` in
+//! `render/plotly.rs`.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
@@ -13,6 +14,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::JoinHandle;
 
 use super::proto::{self, ContentBlock, ControlRequestBody, Delta, Incoming, StreamEvent};
 use super::{
@@ -27,9 +29,10 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Stderr lines kept for the `Died` reason.
 const STDERR_TAIL: usize = 5;
 
-/// The program to run: `SATURN_CLAUDE_BIN` if set, else the configured one.
-fn program(config: &AiConfig) -> OsString {
-    std::env::var_os("SATURN_CLAUDE_BIN")
+/// The program to run: `SATURN_<PROVIDER>_BIN` if set, else the configured one.
+pub(crate) fn program(config: &AiConfig) -> OsString {
+    let name = config.provider.name().to_uppercase();
+    std::env::var_os(format!("SATURN_{name}_BIN"))
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| config.command.clone().into())
 }
@@ -146,8 +149,10 @@ pub(crate) struct Session {
     /// The login check came back without a "no".
     authed: bool,
     ready: bool,
+    /// The last word on the usage limits was that they are spent.
+    limited: bool,
     /// The CLI said it has no login; it exits right after.
-    pub(crate) logged_out: bool,
+    logged_out: bool,
 }
 
 impl Session {
@@ -165,6 +170,7 @@ impl Session {
             alive: false,
             authed: false,
             ready: false,
+            limited: false,
             logged_out: false,
         }
     }
@@ -174,17 +180,6 @@ impl Session {
         let id = format!("saturn_{}", self.next_id);
         self.sent.insert(id.clone(), kind);
         proto::control_request(&id, body)
-    }
-
-    /// The first line to write: the handshake.
-    pub(crate) fn start(&mut self) -> Value {
-        self.request(Sent::Initialize, proto::initialize())
-    }
-
-    /// The login check passed (or could not tell).
-    pub(crate) fn auth_checked(&mut self) {
-        self.authed = true;
-        self.announce(false);
     }
 
     /// Send `Ready` once both the handshake and the login check are through,
@@ -214,8 +209,32 @@ impl Session {
         }
     }
 
-    /// A host command; returns the lines to write to the CLI.
-    pub(crate) fn on_command(&mut self, cmd: AiCommand) -> Vec<Value> {
+}
+
+impl Protocol for Session {
+    fn start(&mut self) -> Vec<Value> {
+        vec![self.request(Sent::Initialize, proto::initialize())]
+    }
+
+    fn on_auth(&mut self, logged_in: Option<bool>) {
+        if logged_in == Some(false) {
+            self.logged_out = true;
+            (self.emit)(AiEvent::NotLoggedIn);
+            return;
+        }
+        self.authed = true;
+        self.announce(false);
+    }
+
+    fn logged_out(&self) -> bool {
+        self.logged_out
+    }
+
+    fn emit(&self, ev: AiEvent) {
+        (self.emit)(ev);
+    }
+
+    fn on_command(&mut self, cmd: AiCommand) -> Vec<Value> {
         match cmd {
             AiCommand::Send { text, images } => vec![proto::user_message(&text, &images)],
             AiCommand::Interrupt => vec![self.request(Sent::Interrupt, proto::interrupt())],
@@ -254,8 +273,7 @@ impl Session {
         }
     }
 
-    /// A line of the CLI's stdout; returns the lines to write back.
-    pub(crate) fn on_line(&mut self, line: &str) -> Vec<Value> {
+    fn on_line(&mut self, line: &str) -> Vec<Value> {
         let msg = match proto::parse(line) {
             Ok(msg) => msg,
             Err(e) => {
@@ -326,6 +344,12 @@ impl Session {
                 }
             }
             Incoming::Result(res) => self.on_result(res),
+            Incoming::RateLimitEvent { rate_limit_info: info } => {
+                self.limited = info.status == "rejected" || info.is_using_overage;
+                if self.limited {
+                    (self.emit)(AiEvent::LimitReached { resets_at: info.resets_at });
+                }
+            }
             Incoming::ControlRequest(req) => return self.on_request(req.request_id, req.request),
             Incoming::ControlResponse(msg) => self.on_response(msg.response),
             Incoming::ControlCancelRequest { request_id } => {
@@ -338,7 +362,9 @@ impl Session {
         }
         Vec::new()
     }
+}
 
+impl Session {
     fn on_result(&mut self, res: proto::ResultMsg) {
         let text = res.result.as_deref().unwrap_or_default();
         let reason = res.terminal_reason.as_deref().unwrap_or_default();
@@ -351,6 +377,8 @@ impl Session {
             TurnOutcome::Completed
         } else if reason.starts_with("aborted") {
             TurnOutcome::Interrupted
+        } else if self.limited || text.starts_with("You've hit your") {
+            TurnOutcome::Limited(text.to_string())
         } else if !text.is_empty() {
             TurnOutcome::Error(text.to_string())
         } else if !res.errors.is_empty() {
@@ -488,27 +516,57 @@ async fn write_line(stdin: &mut ChildStdin, msg: &Value) -> std::io::Result<()> 
     stdin.flush().await
 }
 
-pub(crate) async fn run(config: AiConfig, mut cmd_rx: UnboundedReceiver<AiCommand>, emit: Sink) {
+/// One vendor's protocol, as a state machine without I/O: `drive` feeds it
+/// the CLI's stdout lines and the host's commands, and writes what it returns.
+pub(crate) trait Protocol {
+    /// The first lines to write.
+    fn start(&mut self) -> Vec<Value>;
+    /// A host command; returns the lines to write to the CLI.
+    fn on_command(&mut self, cmd: AiCommand) -> Vec<Value>;
+    /// A line of the CLI's stdout; returns the lines to write back.
+    fn on_line(&mut self, line: &str) -> Vec<Value>;
+    /// The login check is back; `None` when it could not tell.
+    fn on_auth(&mut self, _logged_in: Option<bool>) {}
+    /// `NotLoggedIn` was sent: the process is of no more use.
+    fn logged_out(&self) -> bool;
+    fn emit(&self, ev: AiEvent);
+}
+
+pub(crate) async fn run_claude(config: AiConfig, cmd_rx: UnboundedReceiver<AiCommand>, emit: Sink) {
     let session_id = config
         .resume
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut cmd = command(&config);
-    cmd.args(cli_args(&config, &session_id))
-        .stdin(Stdio::piped())
+    cmd.args(cli_args(&config, &session_id));
+    let session = Session::new(&config, session_id, emit);
+    // The login check runs beside the start-up instead of in front of it.
+    let auth = tokio::spawn(logged_in(config.clone()));
+    drive(config.provider.name(), cmd, session, cmd_rx, Some(auth)).await;
+}
+
+/// Run `cmd` and speak `session`'s protocol with it until either side ends.
+pub(crate) async fn drive(
+    name: &str,
+    mut cmd: Command,
+    mut session: impl Protocol,
+    mut cmd_rx: UnboundedReceiver<AiCommand>,
+    mut auth: Option<JoinHandle<Option<bool>>>,
+) {
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            emit(AiEvent::NotFound {
-                command: program(&config).to_string_lossy().into_owned(),
+            session.emit(AiEvent::NotFound {
+                command: cmd.as_std().get_program().to_string_lossy().into_owned(),
             });
             return;
         }
         Err(e) => {
-            emit(AiEvent::Died {
-                reason: format!("cannot start claude: {e}"),
+            session.emit(AiEvent::Died {
+                reason: format!("cannot start {name}: {e}"),
             });
             return;
         }
@@ -518,17 +576,13 @@ pub(crate) async fn run(config: AiConfig, mut cmd_rx: UnboundedReceiver<AiComman
     let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr")).lines();
     let mut stderr_open = true;
     let mut stderr_tail: VecDeque<String> = VecDeque::new();
-    // The login check runs beside the start-up instead of in front of it.
-    let mut auth = tokio::spawn(logged_in(config.clone()));
-    let mut auth_pending = true;
 
-    let mut session = Session::new(&config, session_id, emit);
-    let mut outgoing = vec![session.start()];
+    let mut outgoing = session.start();
     // Why the loop ended: `None` is a shutdown we chose, `Some` a failure.
     let failure: Option<String> = 'life: loop {
         for msg in outgoing.drain(..) {
             if let Err(e) = write_line(&mut stdin, &msg).await {
-                break 'life Some(format!("claude stdin closed: {e}"));
+                break 'life Some(format!("{name} stdin closed: {e}"));
             }
         }
         tokio::select! {
@@ -539,16 +593,16 @@ pub(crate) async fn run(config: AiConfig, mut cmd_rx: UnboundedReceiver<AiComman
             line = stdout.next_line() => match line {
                 Ok(Some(line)) => {
                     outgoing = session.on_line(&line);
-                    if session.logged_out {
+                    if session.logged_out() {
                         break None;
                     }
                 }
-                Ok(None) => break Some("claude exited".to_string()),
-                Err(e) => break Some(format!("claude stdout: {e}")),
+                Ok(None) => break Some(format!("{name} exited")),
+                Err(e) => break Some(format!("{name} stdout: {e}")),
             },
             line = stderr.next_line(), if stderr_open => match line {
                 Ok(Some(line)) => {
-                    tracing::debug!("claude: {line}");
+                    tracing::debug!("{name}: {line}");
                     if stderr_tail.len() == STDERR_TAIL {
                         stderr_tail.pop_front();
                     }
@@ -556,18 +610,18 @@ pub(crate) async fn run(config: AiConfig, mut cmd_rx: UnboundedReceiver<AiComman
                 }
                 _ => stderr_open = false,
             },
-            res = &mut auth, if auth_pending => {
-                auth_pending = false;
-                if let Ok(Some(false)) = res {
-                    session.logged_out = true;
-                    (session.emit)(AiEvent::NotLoggedIn);
+            res = async { auth.as_mut().expect("checked").await }, if auth.is_some() => {
+                auth = None;
+                session.on_auth(res.ok().flatten());
+                if session.logged_out() {
                     break None;
                 }
-                session.auth_checked();
             }
         }
     };
-    auth.abort();
+    if let Some(auth) = auth {
+        auth.abort();
+    }
 
     // Closing stdin is how the CLI is asked to leave.
     drop(stdin);
@@ -591,7 +645,7 @@ pub(crate) async fn run(config: AiConfig, mut cmd_rx: UnboundedReceiver<AiComman
     while stderr_open
         && let Ok(Ok(Some(line))) = tokio::time::timeout(EXIT_GRACE, stderr.next_line()).await
     {
-        tracing::debug!("claude: {line}");
+        tracing::debug!("{name}: {line}");
         if stderr_tail.len() == STDERR_TAIL {
             stderr_tail.pop_front();
         }
@@ -604,7 +658,7 @@ pub(crate) async fn run(config: AiConfig, mut cmd_rx: UnboundedReceiver<AiComman
         reason = format!("{reason}: {}", Vec::from(stderr_tail).join(" | "));
     }
     tracing::warn!("ai: {reason}");
-    (session.emit)(AiEvent::Died { reason });
+    session.emit(AiEvent::Died { reason });
 }
 
 #[cfg(test)]
@@ -614,7 +668,7 @@ mod tests {
     use serde_json::json;
 
     use super::super::fixtures::{self, Row};
-    use super::super::{Image, ToolContent};
+    use super::super::{Image, Provider, ToolContent};
     use super::*;
 
     /// The one tool `scripts/claude_wire_capture.py` serves.
@@ -633,7 +687,7 @@ mod tests {
     fn session() -> (Session, Arc<Mutex<Vec<AiEvent>>>) {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
-        let mut config = AiConfig::new(".".into());
+        let mut config = AiConfig::new(Provider::Claude, ".".into());
         config.tools = vec![dummy_tool()];
         let session = Session::new(
             &config,
@@ -731,8 +785,8 @@ mod tests {
     /// line the host wrote in the recording must come out, in order and equal.
     fn replay(name: &str) -> Vec<AiEvent> {
         let (mut session, events) = session();
-        session.auth_checked();
-        let mut written: VecDeque<Value> = VecDeque::from([session.start()]);
+        session.on_auth(None);
+        let mut written: VecDeque<Value> = VecDeque::from(session.start());
         for (n, Row { from_cli, msg }) in fixtures::load(name).into_iter().enumerate() {
             if from_cli {
                 written.extend(session.on_line(&msg.to_string()));
@@ -1035,17 +1089,27 @@ mod tests {
     }
 
     #[test]
+    fn a_spent_limit_ends_the_turn_as_limited() {
+        let (mut session, events) = session();
+        session.on_line(&json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1794835200}}).to_string());
+        session.on_line(&json!({"type": "result", "subtype": "success", "is_error": true, "result": "You've hit your session limit"}).to_string());
+        let events = events.lock().unwrap();
+        assert!(matches!(events[0], AiEvent::LimitReached { resets_at: Some(1794835200) }), "{events:?}");
+        assert_eq!(outcomes(&events), [TurnOutcome::Limited("You've hit your session limit".into())]);
+    }
+
+    #[test]
     fn ready_waits_for_the_login_check() {
         let (mut session, events) = session();
         let first = session.start();
-        assert_eq!(first["request"]["subtype"], "initialize");
+        assert_eq!(first[0]["request"]["subtype"], "initialize");
         let reply = proto::control_success("saturn_1", json!({"claude_code_version": "2.1.314"}));
         assert!(session.on_line(&reply.to_string()).is_empty());
         assert!(
             events.lock().unwrap().is_empty(),
             "no Ready before the login check"
         );
-        session.auth_checked();
+        session.on_auth(None);
         assert!(matches!(
             events.lock().unwrap()[..],
             [AiEvent::Ready { model: None, .. }]
@@ -1112,10 +1176,10 @@ mod tests {
         }
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
-        let mut config = AiConfig::new(".".into());
+        let mut config = AiConfig::new(Provider::Claude, ".".into());
         config.command = "/nonexistent/saturn-test-claude".into();
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        run(
+        run_claude(
             config,
             rx,
             Box::new(move |ev| sink.lock().unwrap().push(ev)),
@@ -1130,7 +1194,7 @@ mod tests {
 
     #[test]
     fn cli_arguments() {
-        let mut config = AiConfig::new(".".into());
+        let mut config = AiConfig::new(Provider::Claude, ".".into());
         let args = cli_args(&config, "sid");
         assert!(
             args.windows(2)
